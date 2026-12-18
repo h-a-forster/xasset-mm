@@ -88,7 +88,7 @@ class PolicyConfig:
     beta_init: float = 1.0
     q_alpha_per_s: float = 1.0e-7
     q_beta_per_s: float = 1.0e-5
-    obs_noise_var: float = 1.5e-7
+    obs_noise_var: float = 2.0e-9
     p_alpha_init: float = 1.0e-4
     p_beta_init: float = 0.25
     # Cross-hedging parameters

@@ -404,7 +404,9 @@ def plot_exp5_deribit_calibration(summary: dict[str, Any], out_path: Path) -> No
         f"D. Real Deribit Tape Replay ({cal['duration_s']/60.0:.1f} min, "
         f"{cal['n_leader_trades']:,} BTC / {cal['n_follower_trades']:,} ETH)"
     )
-    ax4.legend(loc="best", fontsize=8.3)
+    y4_lo, y4_hi = ax4.get_ylim()
+    ax4.set_ylim(y4_lo, y4_hi + 0.18 * (y4_hi - y4_lo))
+    ax4.legend(loc="upper center", ncol=2, fontsize=8.3)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300)

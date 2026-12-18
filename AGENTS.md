@@ -17,7 +17,7 @@ python scripts/verify_report_parity.py
 - `src/xasset_mm/kalman.py`: Strictly causal online Joseph-form Kalman filter for time-varying cross-asset beta, basis intercept, EWMA volatilities, implied correlation, and jump hazard.
 - `src/xasset_mm/policies.py`: Five strictly nested quoting and cross-hedging policies (`naive-follower`, `as-follower`, `leader-fv`, `leader-xhedge`, `full-xdesk`).
 - `src/xasset_mm/simulator.py`: Correlated bivariate lead-lag microstructure simulator with compound-Poisson leader jumps, delayed follower convergence, OU/jump basis dynamics, and cancel-vs-snipe latency races.
-- `src/xasset_mm/calibrate.py`: Public Deribit trade fetcher, empirical CCF, Epps effect, exact $O(N_L+N_F)$ Hayashi-Yoshida and lead-lag $U(\theta)$ estimators, basis volatility/half-life, and real-tape asynchronous replay.
+- `src/xasset_mm/calibrate.py`: Public Deribit trade fetcher, empirical CCF, Epps effect, exact $O((N_L+N_F)\log N_F)$ Hayashi-Yoshida and lead-lag $U(\theta)$ estimators, basis volatility/half-life, and real-tape asynchronous replay.
 - `src/xasset_mm/experiments.py`: Five reproducible CRN paired-path Monte Carlo and real-tape experiments.
 - `src/xasset_mm/plotting.py`: Publication-grade 300 DPI figure generation into `results/figures/`.
 - `scripts/fetch_deribit.py`: Fetches bounded public Deribit BTC-PERPETUAL and ETH-PERPETUAL trade history into `data/deribit_btc_eth_trades.json`.

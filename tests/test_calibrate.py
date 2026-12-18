@@ -50,6 +50,68 @@ def test_hayashi_yoshida_matches_bruteforce_asynchronous() -> None:
         assert fast == pytest.approx(ref, abs=1e-14, rel=1e-12)
 
 
+def test_hayashi_yoshida_handles_duplicate_timestamps_and_boundary_ties() -> None:
+    """HY matches brute-force overlap sum on identical grids, boundary ties, and duplicates."""
+    # Boundary-touching identical grids
+    t_same = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    ll = np.array([0.0, 0.01, -0.02, 0.03, 0.01])
+    lf = np.array([0.0, 0.02, -0.01, 0.04, 0.02])
+    for th in (-1.0, 0.0, 1.0):
+        assert hayashi_yoshida_covariance(t_same, ll, t_same, lf, theta_s=th) == pytest.approx(
+            _brute_force_hy(t_same, ll, t_same, lf, theta_s=th), abs=1e-15
+        )
+
+    # Duplicate timestamps producing zero-length intervals (1.0, 1.0]
+    t_dup = np.array([0.0, 1.0, 1.0, 2.0])
+    log_dup = np.array([0.0, 0.01, 0.05, 0.06])
+    t_wide = np.array([0.0, 2.0])
+    log_wide = np.array([0.0, 0.02])
+    assert hayashi_yoshida_covariance(t_dup, log_dup, t_wide, log_wide, 0.0) == pytest.approx(
+        _brute_force_hy(t_dup, log_dup, t_wide, log_wide, 0.0), abs=1e-15
+    )
+    assert hayashi_yoshida_covariance(t_wide, log_wide, t_dup, log_dup, 0.0) == pytest.approx(
+        _brute_force_hy(t_wide, log_wide, t_dup, log_dup, 0.0), abs=1e-15
+    )
+
+    # Decreasing timestamps must raise ValueError instead of silently corrupting searchsorted
+    with pytest.raises(ValueError, match="non-decreasing"):
+        hayashi_yoshida_covariance(np.array([0.0, 2.0, 1.0]), np.zeros(3), t_wide, log_wide, 0.0)
+
+
+def test_collapse_same_timestamp_trades_sorts_unsorted_input() -> None:
+    """collapse_same_timestamp_trades returns strictly increasing timestamps and exact VWAP."""
+    from xasset_mm.calibrate import collapse_same_timestamp_trades
+
+    trades = [
+        {"ts": 2000, "p": 100.0, "a": 1.0},
+        {"ts": 1000, "p": 99.0, "a": 2.0},
+        {"ts": 2000, "p": 103.0, "a": 3.0},
+    ]
+    ts, px = collapse_same_timestamp_trades(trades)
+    assert np.all(np.diff(ts) > 0)
+    assert ts.tolist() == pytest.approx([1.0, 2.0])
+    assert px.tolist() == pytest.approx([99.0, (100.0 * 1.0 + 103.0 * 3.0) / 4.0])
+
+
+def test_dimson_beta_matches_multivariate_ols() -> None:
+    """dimson_beta_5s equals the exact multivariate OLS sum of lag-0..5 coefficients."""
+    from xasset_mm.calibrate import build_causal_grid, collapse_same_timestamp_trades
+
+    snap = load_deribit_snapshot(Path("data/deribit_btc_eth_trades.json"))
+    cal = calibrate_from_snapshot(snap)
+    t_l, p_l = collapse_same_timestamp_trades(snap["leader_trades"])
+    t_f, p_f = collapse_same_timestamp_trades(snap["follower_trades"])
+    _, gl, gf = build_causal_grid(t_l, p_l, t_f, p_f, 1.0)
+    rl = np.diff(np.log(gl))
+    rf = np.diff(np.log(gf))
+
+    k_max = 5
+    y = rf[k_max:]
+    x = np.column_stack([np.ones(len(y))] + [rl[k_max - k : len(rl) - k] for k in range(k_max + 1)])
+    coef, *_ = np.linalg.lstsq(x, y, rcond=None)
+    assert cal.dimson_beta_5s == pytest.approx(float(coef[1:].sum()), abs=1e-12)
+
+
 def test_lead_lag_hy_and_ccf_recover_true_positive_lag() -> None:
     """When follower lags leader by +1.0s, both CCF(tau) and HY U(theta) peak at +1.0s."""
     rng = np.random.default_rng(7)

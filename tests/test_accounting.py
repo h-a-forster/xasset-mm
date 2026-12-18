@@ -157,3 +157,25 @@ def test_simulated_paths_conserve_pnl_exact(policy_name: str) -> None:
     for seed in range(5):
         summary = simulate_path(params, policy_name, seed=900 + seed)
         assert summary.conservation_error < 1e-12
+
+
+@pytest.mark.parametrize(
+    "label,params",
+    [
+        ("zero_fills", MarketParams(horizon_s=30.0, noise_arrival_rate=0.0, sniper_arrival_prob=0.0)),
+        ("large_basis_jump", MarketParams(horizon_s=60.0, basis_jump_intensity=0.2, basis_jump_std=0.02)),
+        ("rho_zero", MarketParams(horizon_s=60.0, rho=0.0)),
+        ("rho_099", MarketParams(horizon_s=60.0, rho=0.99)),
+        ("high_tx_20bps", MarketParams(horizon_s=60.0, leader_fee_bps=20.0)),
+        ("maker_fee_2bps", MarketParams(horizon_s=60.0, follower_maker_fee_bps=2.0)),
+    ],
+)
+def test_adversarial_edge_cases_conserve_pnl_exact(label: str, params: MarketParams) -> None:
+    """Exact 6-bucket conservation (<1e-12) holds across extreme adversarial market regimes."""
+    for policy_name in POLICY_NAMES:
+        summary = simulate_path(params, policy_name, seed=31415)
+        assert summary.conservation_error < 1e-12, f"{label}/{policy_name} violated conservation"
+        if label == "zero_fills":
+            assert summary.total_pnl == 0.0
+            assert summary.n_noise_fills == 0
+            assert summary.n_sniper_fills == 0

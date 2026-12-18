@@ -32,7 +32,7 @@ Policies observe only public prints $(L_t, F_t)$ at or before time $t$ (verified
 
 $$P_{t|t} = (I - K_t H_t) P_{t|t-1} (I - K_t H_t)^\top + K_t R_{\text{eff},t} K_t^\top$$
 
-with causal adaptive basis process noise $Q_{\alpha,t} = \max(q_{\alpha,0}, \hat{\sigma}_{b,t}^2) \Delta t$, leader-jump measurement-noise inflation $R_{\text{eff},t}$ (preventing stale follower prints from biasing $\hat{\beta}_t$ downward), multi-step aggregated return correlation $\hat{\rho}_t$ (mitigating high-frequency Epps attenuation), and online basis AR(1) mean-reversion estimation.
+with bounded causal adaptive basis process noise $Q_{\alpha,t} = \min(\max(q_{\alpha,0}, \hat{\sigma}_{b,t}^2), q_{\alpha,\max}) \Delta t$, decaying causal leader-staleness observation variance $R_{\text{eff},t} = R_{\text{micro}} + 2 s_t^2$ (allowing $\alpha_t$ to track immediate follower basis moves without lag on quiet steps while downweighting stale follower prints after leader jumps), refresh-time Epps-resistant aggregated-return Joseph updates for $\beta_t$ and $\hat{\rho}_t$, and online basis AR(1) mean-reversion estimation.
 
 ### 1.3 Strictly Nested Policies & Multi-Asset Marginal-Variance Skew
 
@@ -56,24 +56,24 @@ Across all `31,205` simulated and replayed paths in Experiments 1–5, 100% of p
 
 ## 2. Experiment 1 — Blind vs Leader-Informed vs Cross-Hedged Ladder
 
-Baseline parameters anchored to live Deribit calibration (`BTC = $45,568.49`, `ETH = $1,495.32`, $\rho = 0.7379$, $\tau_{\text{lag}} = 0.320\text{ s}$, mild time-varying $\beta_t$ drift, latency gap $\Delta = +5\text{ ms}$, leader fee $c_L = 2\text{ bps}$, `N = 400` CRN paths):
+Baseline parameters anchored to live Deribit calibration (`BTC = $45,568.49`, `ETH = $1,495.32`, $\rho = 0.7379$, $\tau_{\text{lag}} = 0.320\text{ s}$, $\kappa_b$ from `105.5 s` basis half-life, active-market leader jump shocks $\lambda_J = 0.075/\text{s}$, $\sigma_J = 16.5\text{ bps}$, mild time-varying $\beta_t$ drift, latency gap $\Delta = +5\text{ ms}$, leader fee $c_L = 2\text{ bps}$, `N = 400` CRN paths):
 
 | Policy | Mean P&L ($) | Std ($) | Sharpe | 5% CVaR ($) | Spread Capture ($) | Adverse Sel. ($) | Sniping Loss Share | Leader Tx Costs ($) | Mean Snipes | Mean Hedges |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `naive-follower` | +0.15 | 167.06 | +0.00 | -492.70 | +52.80 | -73.50 | 139.2% | +0.00 | 71.3 | 0.0 |
-| `as-follower` | +7.89 | 109.12 | +0.07 | -303.01 | +68.18 | -71.13 | 104.3% | +0.00 | 49.2 | 0.0 |
-| `leader-fv` | +25.40 | 112.13 | +0.23 | -316.39 | +25.03 | -43.32 | 173.1% | +0.00 | 103.1 | 0.0 |
-| `leader-xhedge` | -40.72 | 64.39 | -0.63 | -206.74 | +24.83 | -43.28 | 174.3% | -56.60 | 103.2 | 321.5 |
-| `full-xdesk` | +41.32 | 44.28 | +0.93 | -63.85 | +64.62 | -28.27 | 43.7% | -1.28 | 15.9 | 24.4 |
+| `naive-follower` | +0.27 | 168.83 | +0.00 | -501.70 | +53.26 | -74.38 | 139.7% | +0.00 | 72.1 | 0.0 |
+| `as-follower` | +7.91 | 110.57 | +0.07 | -309.10 | +68.75 | -72.12 | 104.9% | +0.00 | 50.0 | 0.0 |
+| `leader-fv` | +54.92 | 83.64 | +0.66 | -134.79 | +68.68 | -25.18 | 36.7% | +0.00 | 30.0 | 0.0 |
+| `leader-xhedge` | +12.16 | 52.43 | +0.23 | -100.13 | +68.73 | -25.20 | 36.7% | -41.73 | 30.0 | 228.9 |
+| `full-xdesk` | +37.06 | 43.60 | +0.85 | -62.00 | +67.94 | -27.92 | 41.1% | -3.73 | 8.7 | 36.8 |
 
 ![Experiment 1: Policy Ladder and Exact Multi-Asset P&L Attribution](results/figures/fig1_ladder_attribution.png)
 
 **Findings:**
-- Blind quoting (`naive-follower`) earns `+$52.80` in quoted spread but loses `-$73.50` (`139.2%` sniping share) to cross-venue snipers, ending flat (`+0.00` Sharpe) with catastrophic `-$492.70` 5% CVaR.
-- Adding Avellaneda-Stoikov inventory skew (`as-follower`) cuts P&L standard deviation by 35% (`$167.06 -> $109.12`) and improves 5% CVaR to `-$303.01`, yet still loses `-$71.13` to stale-quote sniping.
-- Strictly causal Kalman lead-lag fair value (`leader-fv`) cuts adverse selection by 39% (`-$71.13 -> -$43.32`) and triples mean P&L (`+$7.89 -> +$25.40`, Sharpe `+0.23`), but retains unhedged directional tail risk (`-$316.39` CVaR).
-- Naive continuous cross-hedging (`leader-xhedge`) slashes P&L volatility by 43% (`$112.13 -> $64.39`) and cuts 5% CVaR by 35% (`-$316.39 -> -$206.74`), yet executing `321.5` leader rebalances (`$283.0k` turnover) incurs `-$56.60` in leader fees — dragging Sharpe to `-0.63`.
-- `full-xdesk` resolves both failure modes simultaneously: its preemptive latency shield cuts sniper fills from `103.2 -> 15.9` (`43.7%` sniping loss share), while its Whalley-Wilmott band reduces leader hedges `13x` (`321.5 -> 24.4` trades, `-$1.28` fees), raising Sharpe to `+0.93` and compressing 5% CVaR nearly 8x to `-$63.85`.
+- Blind quoting (`naive-follower`) earns `+$53.26` in quoted spread but loses `-$74.38` (`139.7%` sniping share) to cross-venue snipers, ending flat (`+0.00` Sharpe) with catastrophic `-$501.70` 5% CVaR.
+- Adding Avellaneda-Stoikov inventory skew (`as-follower`) cuts P&L standard deviation by 35% (`$168.83 -> $110.57`) and improves 5% CVaR to `-$309.10`, yet still loses `-$72.12` to stale-quote sniping (`104.9%` sniping share).
+- Strictly causal Kalman lead-lag fair value (`leader-fv`) preserves full spread capture (`+$68.68`), slashes adverse selection by 65% (`-$72.12 -> -$25.18`, `36.7%` sniping share), raises Sharpe to `+0.66`, and cuts 5% CVaR to `-$134.79`, while retaining unhedged directional exposure.
+- Naive continuous cross-hedging (`leader-xhedge`) further slashes P&L volatility by 37% (`$83.64 -> $52.43`) and trims 5% CVaR to `-$100.13`, yet executing `228.9` leader rebalances (`$208.6k` turnover) incurs `-$41.73` in leader fees — dragging Sharpe down to `+0.23`.
+- `full-xdesk` resolves both failure modes simultaneously: its preemptive latency shield cuts sniper fills from `30.0 -> 8.7`, while its Whalley-Wilmott band reduces leader turnover `11x` (`$208.6k -> $18.6k`, `36.8` trades, `-$3.73` fees), raising Sharpe to `+0.85` and compressing 5% CVaR more than 8x vs blind to `-$62.00`.
 
 ---
 
@@ -83,18 +83,18 @@ Sweep of maker-minus-sniper latency gap $\Delta = \delta_M - \delta_S \in \{-5, 
 
 | Latency Gap $\Delta$ | `naive-follower` Sharpe | `as-follower` Sharpe | `leader-fv` Sharpe | `leader-xhedge` Sharpe | `full-xdesk` Sharpe | `full-xdesk` Sniping Share | `full-xdesk` 5% CVaR ($) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| -5 ms | -0.04 | -0.03 | +0.42 | -0.02 | +1.33 | 17.2% | -47.0 |
-| 0 ms | -0.04 | -0.03 | +0.25 | -0.33 | +1.15 | 31.3% | -56.0 |
-| +5 ms | -0.04 | -0.03 | +0.15 | -0.59 | +0.86 | 44.5% | -72.9 |
-| +15 ms | -0.04 | -0.03 | +0.00 | -0.86 | +0.67 | 56.4% | -78.1 |
-| +40 ms | -0.04 | -0.03 | -0.01 | -0.88 | +0.65 | 57.8% | -79.9 |
-| +100 ms | -0.04 | -0.03 | -0.01 | -0.88 | +0.67 | 57.7% | -81.5 |
+| -5 ms | -0.05 | -0.03 | +0.79 | +0.57 | +1.35 | 16.0% | -35.8 |
+| 0 ms | -0.05 | -0.03 | +0.71 | +0.41 | +1.06 | 28.8% | -53.0 |
+| +5 ms | -0.05 | -0.03 | +0.59 | +0.23 | +0.81 | 41.5% | -63.0 |
+| +15 ms | -0.05 | -0.03 | +0.46 | +0.04 | +0.58 | 53.4% | -83.1 |
+| +40 ms | -0.05 | -0.03 | +0.45 | +0.02 | +0.55 | 55.5% | -82.2 |
+| +100 ms | -0.05 | -0.03 | +0.45 | +0.02 | +0.55 | 56.6% | -80.7 |
 
 ![Experiment 2: Cross-Venue Sniping Latency Cliff](results/figures/fig2_latency_cliff.png)
 
 **Findings:**
-- Reactive-only lead-lag quoting (`leader-fv`) exhibits a pronounced latency cliff: when the maker beats the sniper (`-5 ms`), `leader-fv` achieves `+0.42` Sharpe (`67.4%` sniping share), but once latency crosses `+15 ms`, snipers win `> 96%` of cancel races, driving `leader-fv` Sharpe to `+0.00` / `-0.01` and `leader-xhedge` to `-0.88`.
-- `full-xdesk` remains solidly profitable across the entire latency cliff (`+1.33` at `-5 ms` to `+0.67` at `+100 ms`) because its preemptive latency shield widens resting quotes ahead of jumps whenever $\Delta > 0$, keeping resting prices outside the sniper's strike zone even when cancel requests lose the matching-engine race.
+- Reactive-only lead-lag quoting (`leader-fv`) exhibits a clear latency cliff: when the maker beats the sniper (`-5 ms`), `leader-fv` achieves `+0.79` Sharpe (`13.7%` sniping share), but once latency crosses `+15 ms`, snipers win `> 96%` of cancel races, compressing `leader-fv` Sharpe to `+0.45` (`54.4%` sniping share) and dragging fee-burdened `leader-xhedge` down from `+0.57` to `+0.02`.
+- `full-xdesk` outperforms every baseline across the entire latency cliff (`+1.35` at `-5 ms` to `+0.55` at `+100 ms`, with 5% CVaR bounded between `-$35.8` and `-$83.1`) because its preemptive latency shield widens resting quotes ahead of jumps whenever $\Delta > 0$, keeping resting prices outside the sniper's strike zone even when cancel requests lose the matching-engine race.
 
 ---
 
@@ -104,18 +104,18 @@ Sweep of exact total correlation $\rho \in \{0.30, 0.60, 0.85, 0.95\}$ plus an o
 
 | Regime | `as-follower` Sharpe | `leader-fv` Sharpe | `leader-xhedge` Sharpe | `full-xdesk` Sharpe | `leader-xhedge` 5% CVaR ($) | `full-xdesk` 5% CVaR ($) | `full-xdesk` Leader Tx ($) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `rho = 0.30` | +0.91 | +0.19 | -0.30 | +1.42 | -271.61 | -38.55 | -0.03 |
-| `rho = 0.60` | +0.29 | +0.30 | -0.44 | +1.11 | -227.98 | -50.92 | -0.40 |
-| `rho = 0.85` | -0.10 | +0.25 | -0.51 | +0.89 | -189.56 | -61.85 | -2.71 |
-| `rho = 0.95` | -0.21 | +0.15 | -0.64 | +0.85 | -187.75 | -52.18 | -5.09 |
-| `basis-shock (rho=0.85)` | -0.23 | -0.19 | -0.72 | +0.31 | -370.17 | -120.54 | -1.12 |
+| `rho = 0.30` | +0.88 | +0.81 | +0.43 | +1.51 | -165.29 | -35.17 | -0.10 |
+| `rho = 0.60` | +0.26 | +0.73 | +0.31 | +1.20 | -155.88 | -47.13 | -1.13 |
+| `rho = 0.85` | -0.10 | +0.48 | +0.05 | +0.76 | -136.14 | -64.21 | -7.07 |
+| `rho = 0.95` | -0.21 | +0.37 | -0.22 | +0.49 | -121.80 | -72.45 | -13.03 |
+| `basis-shock (rho=0.85)` | -0.31 | +0.20 | -0.18 | +0.30 | -256.42 | -121.13 | -2.54 |
 
 ![Experiment 3: Correlation Breakdown and Basis-Shock Stress](results/figures/fig3_basis_breakdown.png)
 
 **Findings:**
-- **When naive cross-hedging backfires:** At $\rho = 0.30$ (where `91%` of follower variance is unhedgeable basis risk), blind `as-follower` scores `+0.91` Sharpe (`-$110.92` CVaR), while naive `leader-xhedge` collapses to `-0.30` Sharpe (`-$271.61` CVaR, `-$39.38` wasted fees) by aggressively hedging a noisy low-$R^2$ beta. `full-xdesk`'s causal $\hat{\rho}_t^2$ gate automatically switches off ineffective cross-hedging (`-$0.03` leader fees), achieving `+1.42` Sharpe and `-$38.55` CVaR.
-- **High-correlation transition:** As $\rho$ increases from `0.30 -> 0.95`, leader-driven sniping intensifies (`as-follower` drops from `+0.91 -> -0.21`), while `full-xdesk` smoothly ramps up cross-hedging (`-$0.03 -> -$5.09` fees) and holds `+0.85` Sharpe (`-$52.18` CVaR vs `-$453.67` for `as-follower`).
-- **Basis-shock stress:** Under orthogonal decoupling jumps, every non-adaptive policy turns negative (`-0.23`, `-0.19`, `-0.72`), whereas `full-xdesk`'s basis-shock z-score damping and defensive widening keep Sharpe positive (`+0.31`) with `3.1x` safer tail risk (`-$120.54` vs `-$370.17`).
+- **When naive cross-hedging backfires:** At $\rho = 0.30$ (where `91%` of follower variance is unhedgeable basis risk), blind `as-follower` scores `+0.88` Sharpe (`-$115.25` CVaR), while naive `leader-xhedge` drops to `+0.43` Sharpe (`-$165.29` CVaR, `-$27.17` wasted fees) by continuously hedging a noisy low-$R^2$ beta. `full-xdesk`'s causal $\hat{\rho}_t^2$ gate automatically switches off ineffective cross-hedging (`-$0.10` leader fees), achieving `+1.51` Sharpe and `-$35.17` CVaR.
+- **High-correlation transition:** As $\rho$ increases from `0.30 -> 0.95`, leader-driven sniping intensifies (`as-follower` drops from `+0.88 -> -0.21`), while `full-xdesk` smoothly ramps up cross-hedging (`-$0.10 -> -$13.03` fees) and holds `+0.49` Sharpe (`-$72.45` CVaR vs `-$454.79` for `as-follower`).
+- **Basis-shock stress:** Under orthogonal decoupling jumps, blind `as-follower` (`-0.31`) and naive `leader-xhedge` (`-0.18`, `-$256.42` CVaR) turn negative, whereas `full-xdesk`'s basis-shock z-score damping and defensive widening keep Sharpe highest (`+0.30`) with `2.1x` safer tail risk (`-$121.13` vs `-$256.42`).
 
 ---
 
@@ -125,19 +125,19 @@ Sweep of one-way leader cross-hedge transaction cost $c_L \in \{0, 1, 2, 4, 6, 8
 
 | Leader Fee $c_L$ | `leader-fv` Sharpe | `leader-xhedge` Sharpe | `full-xdesk` Sharpe | `leader-xhedge` Tx Cost ($) | `full-xdesk` Tx Cost ($) | `leader-xhedge` Turnover ($k) | `full-xdesk` Turnover ($k) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 0 bps | +0.19 | +0.27 | +0.92 | +0.00 | +0.00 | 284.2 | 29.9 |
-| 1 bps | +0.19 | -0.12 | +0.90 | -28.42 | -0.86 | 284.2 | 8.6 |
-| 2 bps | +0.19 | -0.52 | +0.88 | -56.83 | -1.24 | 284.2 | 6.2 |
-| 4 bps | +0.19 | -1.30 | +0.86 | -113.67 | -1.42 | 284.2 | 3.6 |
-| 6 bps | +0.19 | -2.04 | +0.84 | -170.50 | -1.20 | 284.2 | 2.0 |
-| 8 bps | +0.19 | -2.74 | +0.84 | -227.33 | -0.85 | 284.2 | 1.1 |
+| 0 bps | +0.50 | +0.77 | +0.88 | +0.00 | +0.00 | 210.6 | 52.9 |
+| 1 bps | +0.50 | +0.41 | +0.83 | -21.06 | -2.38 | 210.6 | 23.8 |
+| 2 bps | +0.50 | +0.05 | +0.79 | -42.13 | -3.77 | 210.6 | 18.9 |
+| 4 bps | +0.50 | -0.65 | +0.74 | -84.26 | -4.98 | 210.6 | 12.5 |
+| 6 bps | +0.50 | -1.32 | +0.73 | -126.38 | -4.75 | 210.6 | 7.9 |
+| 8 bps | +0.50 | -1.90 | +0.75 | -168.51 | -3.80 | 210.6 | 4.7 |
 
 ![Experiment 4: Cross-Hedge Transaction-Cost Frontier](results/figures/fig4_tx_cost_frontier.png)
 
 **Findings:**
-- At zero leader fee (`0 bps`), continuous beta hedging (`leader-xhedge`, `+0.27` Sharpe, `-$172.10` CVaR) outperforms unhedged `leader-fv` (`+0.19` Sharpe, `-$315.51` CVaR).
-- The break-even crossover for naive continuous cross-hedging occurs below `1 bps`: because its turnover stays stuck at `$284.2k`/session, leader fees scale linearly to `-$227.33` at `8 bps` (`-2.74` Sharpe).
-- `full-xdesk`'s Whalley-Wilmott cubic-root no-trade band expands smoothly with $c_L^{1/3}$ and fee-aware shrinkage, cutting leader turnover from `$29.9k -> $1.1k` across `0 -> 8 bps` while holding Sharpe tightly between `+0.92` and `+0.84` (and 5% CVaR between `-$63.46` and `-$73.45`) across the entire frontier.
+- At zero leader fee (`0 bps`), continuous beta hedging (`leader-xhedge`, `+0.77` Sharpe, `-$114.70` CVaR) cleanly outperforms unhedged `leader-fv` (`+0.50` Sharpe, `-$216.04` CVaR).
+- The break-even crossover for naive continuous cross-hedging occurs below `1 bps`: because its turnover stays stuck at `$210.6k`/session, leader fees scale linearly to `-$168.51` at `8 bps` (`-1.90` Sharpe).
+- `full-xdesk`'s Whalley-Wilmott cubic-root no-trade band expands smoothly with $c_L^{1/3}$ and fee-aware shrinkage, cutting leader turnover from `$52.9k -> $4.7k` across `0 -> 8 bps` while holding Sharpe tightly between `+0.88` and `+0.73` (and 5% CVaR between `-$62.81` and `-$73.41`) across the entire frontier.
 
 ---
 
@@ -154,7 +154,7 @@ Public Deribit trade history (`data/deribit_btc_eth_trades.json`, `1.36 MB`, `2,
 | Mean Prices (BTC / ETH) | `$45,568.49` / `$1,495.32` |
 | Hayashi-Yoshida Async Correlation $\hat{\rho}_{\text{HY}}$ | `0.7379` |
 | Hayashi-Yoshida Beta $\hat{\beta}_{\text{HY}}$ (BTC $\to$ ETH) | `0.9284` |
-| 5-Second Multi-Lag Dimson Beta | `0.7439` |
+| 5-Second Multi-Lag Dimson OLS Beta | `0.7491` |
 | Empirical CCF Peak (0.25s grid) | `0.2609` at `0.00 s` |
 | CCF Lead-Lag Asymmetry ($\sum_{\tau \in (0,2\text{s}]} - \sum_{\tau \in [-2\text{s},0)}$) | `+0.2623` (BTC leads ETH) |
 | Implied Follower Convergence Lag $\hat{\tau}_{\text{lag}}$ | `0.320 s` |
@@ -166,16 +166,16 @@ The empirical tape exhibits textbook cross-asset microstructure: BTC prints `13.
 
 ### 6.2 Strictly Causal Real-Tape Replay
 
-Replaying all 5 policies causally over the `44.7`-minute Deribit tape (`dt = 0.5 s`, $\Delta = +5\text{ ms}$, $c_L = 2\text{ bps}$):
+Replaying all 5 policies strictly causally (starting from neutral $\hat{\beta}_0 = 1.0$ with zero full-window calibration lookahead) over the `44.7`-minute Deribit tape (`dt = 0.5 s`, $\Delta = +5\text{ ms}$, $c_L = 2\text{ bps}$):
 
 | Policy | Total P&L ($) | Spread Capture ($) | Adverse Sel. ($) | Leader Tx Costs ($) | Sniper Fills | Hedge Trades | Conservation Error |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `naive-follower` | +191.81 | +219.15 | -20.01 | +0.00 | 18 | 0 | 0.0e+00 |
-| `as-follower` | +198.35 | +205.95 | -22.73 | +0.00 | 24 | 0 | 0.0e+00 |
-| `leader-fv` | +186.73 | +197.25 | -22.27 | +0.00 | 22 | 0 | 0.0e+00 |
-| `leader-xhedge` | +93.27 | +197.24 | -22.27 | -81.52 | 22 | 792 | 0.0e+00 |
-| `full-xdesk` | +218.54 | +203.48 | -14.53 | -0.77 | 7 | 16 | 0.0e+00 |
+| `naive-follower` | +191.44 | +218.78 | -20.01 | +0.00 | 17 | 0 | 0.0e+00 |
+| `as-follower` | +197.98 | +205.59 | -22.73 | +0.00 | 23 | 0 | 0.0e+00 |
+| `leader-fv` | +187.97 | +206.03 | -21.09 | +0.00 | 19 | 0 | 0.0e+00 |
+| `leader-xhedge` | +77.31 | +206.29 | -21.06 | -101.96 | 19 | 812 | 0.0e+00 |
+| `full-xdesk` | +209.37 | +201.69 | -12.46 | -3.15 | 6 | 59 | 0.0e+00 |
 
 ![Experiment 5: Real Deribit Calibration and Causal Tape Replay](results/figures/fig5_deribit_calibration_replay.png)
 
-On the live tape, naive continuous hedging (`leader-xhedge`) fires `792` BTC hedge trades (`$407.6k` turnover), surrendering `-$81.52` in fees and cutting total P&L in half (`+$93.27`). By contrast, `full-xdesk` slashes sniper fills from `24 -> 7` (reducing adverse selection to `-$14.53`) and fires only `16` Whalley-Wilmott band hedges (`-$0.77` fees), delivering the highest realized P&L (`+$218.54`) with exact `0.0e+00` accounting conservation error.
+On the live tape, naive continuous hedging (`leader-xhedge`) fires `812` BTC hedge trades (`$509.8k` turnover), surrendering `-$101.96` in fees and cutting total P&L by more than half (`+$77.31`). By contrast, `full-xdesk` slashes sniper fills from `23 -> 6` (reducing adverse selection to `-$12.46`), caps max follower inventory at `$10.0k` (vs `$35.0k` blind), and fires only `59` Whalley-Wilmott band hedges (`-$3.15` fees), delivering the highest realized P&L (`+$209.37`) with exact `0.0e+00` accounting conservation error.

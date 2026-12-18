@@ -56,7 +56,12 @@ def generate_market_trajectory(params: MarketParams, seed: int) -> MarketTraject
     for idx in nz_l:
         j_l[idx] = float(rng.normal(0.0, params.jump_std, size=int(n_jumps_l[idx])).sum())
 
-    # Orthogonal basis-shock jumps (non-zero in Exp 3 basis-shock stress)
+    u_noise_bid = rng.random(n)
+    u_noise_ask = rng.random(n)
+    u_sniper_active = rng.random(n)
+    z_sniper_race = rng.standard_normal(n)
+
+    # Orthogonal basis-shock jumps drawn last so zero-jump and shock regimes share exact CRN streams
     j_b = np.zeros(n, dtype=np.float64)
     if params.basis_jump_intensity > 0.0:
         n_jumps_b = rng.poisson(params.basis_jump_intensity * dt, size=n)
@@ -65,11 +70,6 @@ def generate_market_trajectory(params: MarketParams, seed: int) -> MarketTraject
             j_b[idx] = float(
                 rng.normal(0.0, params.basis_jump_std, size=int(n_jumps_b[idx])).sum()
             )
-
-    u_noise_bid = rng.random(n)
-    u_noise_ask = rng.random(n)
-    u_sniper_active = rng.random(n)
-    z_sniper_race = rng.standard_normal(n)
 
     x = np.empty(n + 1, dtype=np.float64)
     b = np.empty(n + 1, dtype=np.float64)
@@ -198,9 +198,13 @@ def simulate_on_trajectory(
             float(trajectory.z_sniper_race[t]) < (params.latency_gap_ms / jitter)
         )
 
-        if sniper_present and prev_quote is not None:
+        if sniper_present:
             # Check stale resting ask (leader jumped UP -> F* > resting ask + sniper cost)
-            if prev_quote.ask_active and f_star_t > prev_quote.ask * (1.0 + sniper_edge):
+            if (
+                prev_quote is not None
+                and prev_quote.ask_active
+                and f_star_t > prev_quote.ask * (1.0 + sniper_edge)
+            ):
                 new_ask_still_stale = new_quote.ask_active and (
                     f_star_t > new_quote.ask * (1.0 + sniper_edge)
                 )
@@ -235,9 +239,29 @@ def simulate_on_trajectory(
                         )
                     )
                     sniped_ask = True
+            elif new_quote.ask_active and f_star_t > new_quote.ask * (1.0 + sniper_edge):
+                # Freshly posted or re-activated ask inside sniper strike zone
+                exec_px = new_quote.ask
+                fills.append(
+                    FillEvent(
+                        step=t,
+                        side=-1,
+                        qty=sniper_qty,
+                        exec_price=exec_px,
+                        follower_mid_at_fill=f_t,
+                        fundamental_at_fill=f_star_t,
+                        fee=sniper_qty * exec_px * follower_fee_frac,
+                        is_sniper=True,
+                    )
+                )
+                sniped_ask = True
 
             # Check stale resting bid (leader jumped DOWN -> F* < resting bid - sniper cost)
-            if prev_quote.bid_active and f_star_t < prev_quote.bid * (1.0 - sniper_edge):
+            if (
+                prev_quote is not None
+                and prev_quote.bid_active
+                and f_star_t < prev_quote.bid * (1.0 - sniper_edge)
+            ):
                 new_bid_still_stale = new_quote.bid_active and (
                     f_star_t < new_quote.bid * (1.0 - sniper_edge)
                 )
@@ -271,6 +295,22 @@ def simulate_on_trajectory(
                         )
                     )
                     sniped_bid = True
+            elif new_quote.bid_active and f_star_t < new_quote.bid * (1.0 - sniper_edge):
+                # Freshly posted or re-activated bid inside sniper strike zone
+                exec_px = new_quote.bid
+                fills.append(
+                    FillEvent(
+                        step=t,
+                        side=+1,
+                        qty=sniper_qty,
+                        exec_price=exec_px,
+                        follower_mid_at_fill=f_t,
+                        fundamental_at_fill=f_star_t,
+                        fee=sniper_qty * exec_px * follower_fee_frac,
+                        is_sniper=True,
+                    )
+                )
+                sniped_bid = True
 
         # 2. Uninformed (noise) follower order flow against active new_quote
         if new_quote.bid_active and not sniped_bid:

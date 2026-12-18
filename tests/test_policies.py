@@ -108,3 +108,69 @@ def test_all_five_policy_names_valid() -> None:
         pol = make_policy(name)
         q = pol.step(_obs(step=0))
         assert q.ask > q.bid
+
+
+def test_crn_alignment_preserved_with_basis_jumps() -> None:
+    """Enabling basis jumps must not shift CRN noise/sniper streams relative to zero-jump paths."""
+    import numpy as np
+
+    from xasset_mm.simulator import generate_market_trajectory
+    from xasset_mm.types import MarketParams
+
+    p_clean = MarketParams(horizon_s=60.0, rho=0.85, basis_jump_intensity=0.0)
+    p_shock = MarketParams(horizon_s=60.0, rho=0.85, basis_jump_intensity=0.035, basis_jump_std=0.0035)
+    t_clean = generate_market_trajectory(p_clean, seed=30000)
+    t_shock = generate_market_trajectory(p_shock, seed=30000)
+
+    assert np.array_equal(t_clean.leader_mid, t_shock.leader_mid)
+    assert np.array_equal(t_clean.u_noise_bid, t_shock.u_noise_bid)
+    assert np.array_equal(t_clean.u_noise_ask, t_shock.u_noise_ask)
+    assert np.array_equal(t_clean.u_sniper_active, t_shock.u_sniper_active)
+    assert np.array_equal(t_clean.z_sniper_race, t_shock.z_sniper_race)
+
+
+def test_sniper_catches_freshly_activated_stale_quote() -> None:
+    """A policy cannot dodge snipers by toggling ask_active off then on inside the strike zone."""
+    import numpy as np
+
+    from xasset_mm.policies import BasePolicy
+    from xasset_mm.simulator import MarketTrajectory, simulate_on_trajectory
+    from xasset_mm.types import MarketParams, Quote
+
+    class _TogglePolicy(BasePolicy):
+        def step(self, obs: Observation) -> Quote:
+            # Inactive at step 0, posts stale ask below fundamental at step 1
+            return Quote(
+                bid=99.0,
+                ask=100.0,
+                fair_value=100.0,
+                target_leader_qty=0.0,
+                reacts_to_leader=True,
+                beta_hat=1.0,
+                rho_hat=0.9,
+                basis_hat=0.0,
+                bid_active=False,
+                ask_active=(obs.step == 1),
+            )
+
+    params = MarketParams(
+        horizon_s=0.5,
+        dt=0.25,
+        sniper_arrival_prob=1.0,
+        noise_arrival_rate=0.0,
+        latency_gap_ms=-50.0,
+    )
+    traj = MarketTrajectory(
+        leader_mid=np.array([1000.0, 1020.0, 1020.0]),
+        follower_mid=np.array([100.0, 100.0, 102.0]),
+        follower_fundamental=np.array([100.0, 102.0, 102.0]),
+        beta_true=np.array([1.0, 1.0, 1.0]),
+        u_noise_bid=np.array([0.99, 0.99]),
+        u_noise_ask=np.array([0.99, 0.99]),
+        u_sniper_active=np.array([0.0, 0.0]),
+        z_sniper_race=np.array([10.0, 10.0]),
+    )
+    summary, _ = simulate_on_trajectory(
+        params, traj, _TogglePolicy(PolicyConfig(name="toggle")), seed=0
+    )
+    assert summary.n_sniper_fills == 1

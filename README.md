@@ -5,7 +5,7 @@ When two linked assets trade side by side — like Bitcoin and Ethereum perpetua
 **What we found:**
 - **Watching the faster asset isn't enough when you are even slightly slower than snipers:** reacting only after a jump loses the cancel race once latency slips past 5–15 milliseconds, so resting quotes must widen *preemptively* based on live jump risk and latency exposure.
 - **Naive continuous cross-hedging destroys returns:** hedging every fill cuts tail risk, but paying fees on hundreds of small rebalances drags returns sharply negative once one-way hedge fees exceed ~1 bp — or whenever correlation breaks down.
-- **Combining a causal fair-value filter, a preemptive latency shield, and a no-trade hedging band wins everywhere:** across 31,200 paired Monte Carlo sessions and a 44.7-minute real Deribit trade replay, the full cross-asset desk achieves the highest risk-adjusted return (`+0.93` Sharpe vs `+0.00` blind) while cutting worst-5% tail losses by nearly 8x (`-$63.85` vs `-$492.70`).
+- **Combining a causal fair-value filter, a preemptive latency shield, and a no-trade hedging band wins everywhere:** across 31,200 paired Monte Carlo sessions and a strictly causal 44.7-minute real Deribit trade replay, the full cross-asset desk achieves the highest risk-adjusted return (`+0.85` Sharpe vs `+0.00` blind) while cutting worst-5% tail losses by more than 8x (`-$62.00` vs `-$501.70`).
 
 <details>
 <summary>Key terms (plain English)</summary>
@@ -29,11 +29,11 @@ Calibrated to live Deribit `BTC-PERPETUAL` (`25,768` trades) and `ETH-PERPETUAL`
 
 | Policy | Mean P&L ($) | Session Sharpe | 5% CVaR ($) | Sniping Loss Share | Mean Leader Tx Costs ($) | Max Conservation Error |
 |---|---:|---:|---:|---:|---:|---:|
-| `naive-follower` | +0.15 | +0.00 | -492.70 | 139.2% | +0.00 | 1.14e-13 |
-| `as-follower` | +7.89 | +0.07 | -303.01 | 104.3% | +0.00 | 2.84e-14 |
-| `leader-fv` | +25.40 | +0.23 | -316.39 | 173.1% | +0.00 | 1.78e-14 |
-| `leader-xhedge` | -40.72 | -0.63 | -206.74 | 174.3% | -56.60 | 2.84e-14 |
-| `full-xdesk` | +41.32 | +0.93 | -63.85 | 43.7% | -1.28 | 2.84e-14 |
+| `naive-follower` | +0.27 | +0.00 | -501.70 | 139.7% | +0.00 | 5.68e-14 |
+| `as-follower` | +7.91 | +0.07 | -309.10 | 104.9% | +0.00 | 2.84e-14 |
+| `leader-fv` | +54.92 | +0.66 | -134.79 | 36.7% | +0.00 | 5.68e-14 |
+| `leader-xhedge` | +12.16 | +0.23 | -100.13 | 36.7% | -41.73 | 3.55e-14 |
+| `full-xdesk` | +37.06 | +0.85 | -62.00 | 41.1% | -3.73 | 2.84e-14 |
 
 ![Nested Policy Ladder and Exact Multi-Asset P&L Attribution](results/figures/fig1_ladder_attribution.png)
 
@@ -53,7 +53,7 @@ Full derivations, all 5 experiment tables, latency-cliff sweeps, correlation/bas
    - Observed follower mid $y_t$ absorbs follower-venue basis moves $db_t$ immediately while converging with finite lag $\tau_{\text{lag}}$ toward leader-induced fundamental moves, creating a physical cross-venue stale-quote window where snipers race maker cancels with latency gap $\Delta = \delta_M - \delta_S$ and jitter $\sigma_{\text{jit}}$.
 
 2. **Strictly Causal Online Joseph-Form Kalman Filter (`src/xasset_mm/kalman.py`)**:
-   - Tracks centered log-price state $\theta_t = [\alpha_t, \beta_t]^\top$ via exact scalar 2×2 Joseph-form updates with causal adaptive basis process noise $Q_\alpha = \max(q_{\alpha,0}, \hat{\sigma}_{b,t}^2)$, multi-step Epps-resistant correlation $\hat{\rho}_t$, basis AR(1) mean-reversion rate $\hat{\kappa}_b$, and leader-jump / basis-shock z-scores.
+   - Tracks centered log-price state $\theta_t = [\alpha_t, \beta_t]^\top$ via exact scalar 2×2 Joseph-form updates: per-step basis-intercept tracking with decaying causal leader-staleness observation variance $R_{\text{eff},t} = R_{\text{micro}} + 2 s_t^2$ (absorbing follower basis moves immediately while ignoring stale prints after leader jumps), bounded adaptive basis process noise $Q_\alpha$, refresh-time Epps-resistant aggregated-return updates for $\beta_t$ and $\hat{\rho}_t$, basis AR(1) mean-reversion rate $\hat{\kappa}_b$, and leader-jump / basis-shock z-scores.
 
 3. **Five Strictly Nested Policies (`src/xasset_mm/policies.py`)**:
    - `naive-follower`: Blind to leader; fixed symmetric spread.

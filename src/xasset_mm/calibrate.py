@@ -161,13 +161,19 @@ def collapse_same_timestamp_trades(
     if not trades:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
+    # Guarantee chronological ordering without mutating the caller's list
+    is_sorted = all(
+        int(trades[i]["ts"]) <= int(trades[i + 1]["ts"]) for i in range(len(trades) - 1)
+    )
+    ordered = trades if is_sorted else sorted(trades, key=lambda r: int(r["ts"]))
+
     ts_list: list[float] = []
     px_list: list[float] = []
-    cur_ts = int(trades[0]["ts"])
+    cur_ts = int(ordered[0]["ts"])
     w_sum = 0.0
     pw_sum = 0.0
 
-    for tr in trades:
+    for tr in ordered:
         ts = int(tr["ts"])
         p = float(tr["p"])
         a = max(float(tr.get("a", 1.0)), 1e-9)
@@ -203,13 +209,17 @@ def hayashi_yoshida_covariance(
     """
     if len(t_leader) < 2 or len(t_follower) < 2:
         return 0.0
+    if np.any(np.diff(t_leader) < 0.0) or np.any(np.diff(t_follower) < 0.0):
+        raise ValueError("Timestamps passed to hayashi_yoshida_covariance must be non-decreasing.")
 
-    r_l = np.diff(log_leader)
-    r_f = np.diff(log_follower)
     a = t_leader[:-1] + theta_s
     b = t_leader[1:] + theta_s
     s_start = t_follower[:-1]
     s_end = t_follower[1:]
+
+    # Zero-length intervals (t, t] are empty sets and contribute zero overlap by definition
+    r_l = np.where(b > a, np.diff(log_leader), 0.0)
+    r_f = np.where(s_end > s_start, np.diff(log_follower), 0.0)
 
     # Follower interval k overlaps (a_i, b_i] iff s_end[k] > a_i AND s_start[k] < b_i
     j_start = np.searchsorted(s_end, a, side="right")
@@ -219,7 +229,7 @@ def hayashi_yoshida_covariance(
     csum_f[0] = 0.0
     np.cumsum(r_f, out=csum_f[1:])
 
-    valid = j_end > j_start
+    valid = (b > a) & (j_end > j_start)
     if not np.any(valid):
         return 0.0
     overlap_sum = csum_f[j_end[valid]] - csum_f[j_start[valid]]
@@ -363,16 +373,19 @@ def calibrate_from_snapshot(snapshot: dict[str, Any]) -> CalibrationResult:
         float(np.std(rf_5s)) / math.sqrt(5.0) if len(rf_5s) > 4 else math.sqrt(hy_var_f / duration_s)
     )
 
-    # 5s multi-lag Dimson beta: sum_{k=0..5} Cov(r_F(t), r_L(t-k)) / Var(r_L)
-    var_rl_1s = float(np.var(rl_1s)) if len(rl_1s) > 10 else 1e-12
-    dimson_beta = 0.0
+    # 5s multi-lag Dimson (1979) multivariate OLS beta:
+    # r_F(t) = c + sum_{k=0..5} beta_k * r_L(t-k) + eps_t, beta_Dimson = sum_k beta_k
     max_d = min(5, max(len(rl_1s) // 4, 0))
-    for k in range(max_d + 1):
-        if k == 0:
-            cov_k = float(np.cov(rl_1s, rf_1s, ddof=0)[0, 1])
-        else:
-            cov_k = float(np.cov(rl_1s[:-k], rf_1s[k:], ddof=0)[0, 1])
-        dimson_beta += cov_k / max(var_rl_1s, 1e-20)
+    if len(rl_1s) > max_d + 2:
+        y_ols = rf_1s[max_d:]
+        x_ols = np.column_stack(
+            [np.ones(len(y_ols), dtype=np.float64)]
+            + [rl_1s[max_d - k : len(rl_1s) - k] for k in range(max_d + 1)]
+        )
+        coef, *_ = np.linalg.lstsq(x_ols, y_ols, rcond=None)
+        dimson_beta = float(math.fsum(coef[1:].tolist()))
+    else:
+        dimson_beta = 0.0
 
     # 6. Realized residual log-basis volatility (consistent 5s grid) & AR(1) half-life on 1s grid
     beta_use = hy_beta if 0.1 < hy_beta < 3.0 else max(0.5, min(2.0, dimson_beta))
@@ -548,9 +561,10 @@ def replay_real_tape(
 
     results: dict[str, PathSummary] = {}
     for pname in POLICY_NAMES:
+        # Strictly causal neutral initialization: NEVER pass full-window cal.hy_beta into PolicyConfig!
         cfg = PolicyConfig(
             name=pname,
-            beta_init=max(0.4, min(2.0, beta_ref)),
+            beta_init=1.0,
             leader_fee_bps=leader_fee_bps,
             known_latency_gap_ms=latency_gap_ms,
         )
@@ -589,34 +603,42 @@ def replay_real_tape(
             sniped_ask = False
             sniped_bid = False
 
-            # Check whether BTC actually moved in this step (cross-venue trigger)
+            # Check signed BTC return in this step (cross-venue directional sniper trigger)
             btc_ret_bps = (
-                abs(1.0e4 * (l_t - float(g_l[t - 1])) / max(float(g_l[t - 1]), 1e-12))
+                1.0e4 * (l_t - float(g_l[t - 1])) / max(float(g_l[t - 1]), 1e-12)
                 if t > 0
                 else 0.0
             )
             sniper_wins = float(z_race[t]) < (latency_gap_ms / jitter)
 
-            if prev_quote is not None and btc_ret_bps >= 1.0:
-                if prev_quote.ask_active and f_mo > prev_quote.ask * (1.0 + sniper_edge):
-                    new_stale = q.ask_active and f_mo > q.ask * (1.0 + sniper_edge)
-                    if (not q.reacts_to_leader) or sniper_wins:
-                        fills.append(
-                            FillEvent(t, -1, lot_qty, prev_quote.ask, f_t, f_mo, 0.0, True)
-                        )
-                        sniped_ask = True
-                    elif new_stale:
+            if prev_quote is not None:
+                if btc_ret_bps >= 1.0:
+                    if prev_quote.ask_active and f_mo > prev_quote.ask * (1.0 + sniper_edge):
+                        new_stale = q.ask_active and f_mo > q.ask * (1.0 + sniper_edge)
+                        if (not q.reacts_to_leader) or sniper_wins:
+                            fills.append(
+                                FillEvent(t, -1, lot_qty, prev_quote.ask, f_t, f_mo, 0.0, True)
+                            )
+                            sniped_ask = True
+                        elif new_stale:
+                            fills.append(FillEvent(t, -1, lot_qty, q.ask, f_t, f_mo, 0.0, True))
+                            sniped_ask = True
+                    elif q.ask_active and f_mo > q.ask * (1.0 + sniper_edge):
                         fills.append(FillEvent(t, -1, lot_qty, q.ask, f_t, f_mo, 0.0, True))
                         sniped_ask = True
 
-                if prev_quote.bid_active and f_mo < prev_quote.bid * (1.0 - sniper_edge):
-                    new_stale = q.bid_active and f_mo < q.bid * (1.0 - sniper_edge)
-                    if (not q.reacts_to_leader) or sniper_wins:
-                        fills.append(
-                            FillEvent(t, +1, lot_qty, prev_quote.bid, f_t, f_mo, 0.0, True)
-                        )
-                        sniped_bid = True
-                    elif new_stale:
+                if btc_ret_bps <= -1.0:
+                    if prev_quote.bid_active and f_mo < prev_quote.bid * (1.0 - sniper_edge):
+                        new_stale = q.bid_active and f_mo < q.bid * (1.0 - sniper_edge)
+                        if (not q.reacts_to_leader) or sniper_wins:
+                            fills.append(
+                                FillEvent(t, +1, lot_qty, prev_quote.bid, f_t, f_mo, 0.0, True)
+                            )
+                            sniped_bid = True
+                        elif new_stale:
+                            fills.append(FillEvent(t, +1, lot_qty, q.bid, f_t, f_mo, 0.0, True))
+                            sniped_bid = True
+                    elif q.bid_active and f_mo < q.bid * (1.0 - sniper_edge):
                         fills.append(FillEvent(t, +1, lot_qty, q.bid, f_t, f_mo, 0.0, True))
                         sniped_bid = True
 

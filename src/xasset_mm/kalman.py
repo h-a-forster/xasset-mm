@@ -4,9 +4,18 @@ Tracks the centered log-price cointegration / hedge-ratio state
 
     y_tilde_t = alpha_t + beta_t * x_tilde_t + eps_t
 
-where x_tilde_t = log(L_t / L_0) and y_tilde_t = log(F_t / F_0), using the
-numerically stable Joseph-form 2x2 covariance update implemented in exact scalar
-arithmetic for high-throughput Monte Carlo simulation.
+where x_tilde_t = log(L_t / L_0) and y_tilde_t = log(F_t / F_0), using exact
+scalar 2x2 Joseph-form covariance updates for high-throughput simulation:
+
+1. Per-step basis intercept update (H = [1, 0]) with microstructure noise plus
+   decaying causal leader-staleness variance R_eff = R_micro + 2 * s_t^2.
+   On quiet steps (s_t^2 ~ 0), posterior alpha absorbs follower basis moves
+   immediately without lag; after a leader jump (s_t^2 >> P_00), the stale
+   follower print is downweighted so fair value immediately tracks the leader.
+2. Refresh-time Epps-resistant aggregated-return update (H = [0, agg_dx]) for
+   beta_t and implied correlation rho_hat once both legs have updated over at
+   least ``corr_agg_s`` seconds (preventing high-frequency stale-print Epps
+   attenuation on sparse follower tapes).
 """
 
 from __future__ import annotations
@@ -48,14 +57,17 @@ class OnlineCrossAssetKalman:
         beta_init: float = 1.0,
         q_alpha_per_s: float = 1.0e-7,
         q_beta_per_s: float = 1.0e-5,
-        obs_noise_var: float = 1.5e-7,
+        obs_noise_var: float = 2.0e-9,
         p_alpha_init: float = 1.0e-4,
         p_beta_init: float = 0.25,
         beta_min: float = 0.0,
         beta_max: float = 3.0,
         ewma_slow_half_life_s: float = 30.0,
         ewma_fast_half_life_s: float = 2.0,
-        corr_agg_s: float = 2.0,
+        corr_agg_s: float = 3.0,
+        max_refresh_s: float = 15.0,
+        stale_tau_s: float = 0.45,
+        q_alpha_max_per_s: float = 1.0e-3,
         init_sigma_leader: float = 0.00018,
         init_sigma_follower: float = 0.00024,
         init_rho: float = 0.80,
@@ -68,6 +80,9 @@ class OnlineCrossAssetKalman:
         self.ewma_slow_half_life_s = ewma_slow_half_life_s
         self.ewma_fast_half_life_s = ewma_fast_half_life_s
         self.corr_agg_s = corr_agg_s
+        self.max_refresh_s = max_refresh_s
+        self.stale_tau_s = stale_tau_s
+        self.q_alpha_max_per_s = q_alpha_max_per_s
 
         self._initialized = False
         self._log_l0 = 0.0
@@ -75,6 +90,7 @@ class OnlineCrossAssetKalman:
         self._prev_x = 0.0
         self._prev_y = 0.0
         self._prev_basis = 0.0
+        self._stale_var = 0.0
 
         # Scalar state theta = [alpha, beta] and symmetric 2x2 covariance P
         self._alpha = 0.0
@@ -91,7 +107,7 @@ class OnlineCrossAssetKalman:
             init_sigma_follower * init_sigma_follower
         )
 
-        # Multi-step return aggregation buffer for lag-robust correlation rho_hat
+        # Refresh-time multi-step return aggregation buffer for lag-robust beta & rho_hat
         self._agg_dt = 0.0
         self._agg_dx = 0.0
         self._agg_dy = 0.0
@@ -122,6 +138,46 @@ class OnlineCrossAssetKalman:
     def alpha_hat(self) -> float:
         return self._alpha
 
+    def _joseph_update(self, h0: float, h1: float, innov: float, r_eff: float) -> None:
+        """Apply exact scalar 2x2 Joseph-form measurement update with H = [h0, h1]."""
+        p00 = self._p00
+        p01 = self._p01
+        p11 = self._p11
+
+        ph0 = p00 * h0 + p01 * h1
+        ph1 = p01 * h0 + p11 * h1
+        s_var = h0 * ph0 + h1 * ph1 + r_eff
+        inv_s = 1.0 / (s_var if s_var > 1e-30 else 1e-30)
+        k0 = ph0 * inv_s
+        k1 = ph1 * inv_s
+
+        alpha_post = self._alpha + k0 * innov
+        beta_post = self._beta + k1 * innov
+        if beta_post < self.beta_min:
+            beta_post = self.beta_min
+        elif beta_post > self.beta_max:
+            beta_post = self.beta_max
+
+        # M = I - K H
+        m00 = 1.0 - k0 * h0
+        m01 = -k0 * h1
+        m10 = -k1 * h0
+        m11 = 1.0 - k1 * h1
+
+        # M P_pred M^T + r_eff * (K K^T)
+        mp00 = m00 * p00 + m01 * p01
+        mp01 = m00 * p01 + m01 * p11
+        mp10 = m10 * p00 + m11 * p01
+        mp11 = m10 * p01 + m11 * p11
+
+        self._alpha = alpha_post
+        self._beta = beta_post
+        self._p00 = mp00 * m00 + mp01 * m01 + r_eff * k0 * k0
+        self._p01 = (
+            0.5 * ((mp00 * m10 + mp01 * m11) + (mp10 * m00 + mp11 * m01)) + r_eff * k0 * k1
+        )
+        self._p11 = mp10 * m10 + mp11 * m11 + r_eff * k1 * k1
+
     def update(self, leader_mid: float, follower_mid: float, dt: float) -> KalmanSnapshot:
         """Ingest public prints (leader_mid, follower_mid) causally and emit snapshot."""
         log_l = math.log(leader_mid if leader_mid > 1e-12 else 1e-12)
@@ -134,6 +190,7 @@ class OnlineCrossAssetKalman:
             self._prev_x = 0.0
             self._prev_y = 0.0
             self._prev_basis = 0.0
+            self._stale_var = 0.0
             return KalmanSnapshot(
                 alpha_hat=self._alpha,
                 beta_hat=self._beta,
@@ -167,61 +224,29 @@ class OnlineCrossAssetKalman:
         basis_step_innov = dy - beta_prior * dx
         basis_shock_z = abs(basis_step_innov) / sigma_b_step
 
-        # 1. Predict step: P_pred = P + Q
-        # Adapt alpha process noise causally to observed basis variance so the filter
-        # remains well-specified across both high-rho cointegration and low-rho basis regimes.
-        q_alpha_eff = self._var_b_slow if self._var_b_slow > self.q_alpha_per_s else self.q_alpha_per_s
-        p00 = self._p00 + q_alpha_eff * dt_eff
-        p01 = self._p01
-        p11 = self._p11 + self.q_beta_per_s * dt_eff
+        # Causal decaying expected leader-driven staleness variance
+        stale_decay = math.exp(-2.0 * dt_eff / self.stale_tau_s)
+        leader_imp = beta_prior * dx
+        self._stale_var = stale_decay * self._stale_var + leader_imp * leader_imp
 
+        # 1. Predict step: P_pred = P + Q (bounded adaptive basis process noise)
+        q_alpha_eff = self._var_b_slow if self._var_b_slow > self.q_alpha_per_s else self.q_alpha_per_s
+        if q_alpha_eff > self.q_alpha_max_per_s:
+            q_alpha_eff = self.q_alpha_max_per_s
+        self._p00 += q_alpha_eff * dt_eff
+        self._p11 += self.q_beta_per_s * dt_eff
+
+        # 2. Step-level Joseph-form update for basis intercept alpha (H = [1, 0])
+        #    When leader is quiet (stale_var ~ 0), R_eff ~ obs_noise_var << P_00 so alpha
+        #    immediately absorbs follower basis moves without lag. When leader just jumped,
+        #    R_eff >> P_00 so the stale follower print is ignored and FV tracks the leader.
         y_pred = self._alpha + self._beta * x_t
         innov = y_t - y_pred
+        r_eff = self.obs_noise_var + 2.0 * self._stale_var
+        self._joseph_update(1.0, 0.0, innov, r_eff)
 
-        # 2. Exact scalar 2x2 Joseph-form measurement update with H = [1, x_t]
-        excess_z = leader_jump_z - 2.0
-        r_scale = 1.0 + (3.0 * excess_z * excess_z if excess_z > 0.0 else 0.0)
-        r_eff = self.obs_noise_var * r_scale
-
-        ph0 = p00 + p01 * x_t
-        ph1 = p01 + p11 * x_t
-        s_var = ph0 + ph1 * x_t + r_eff
-        inv_s = 1.0 / s_var
-        k0 = ph0 * inv_s
-        k1 = ph1 * inv_s
-
-        alpha_post = self._alpha + k0 * innov
-        beta_post = self._beta + k1 * innov
-        if beta_post < self.beta_min:
-            beta_post = self.beta_min
-        elif beta_post > self.beta_max:
-            beta_post = self.beta_max
-
-        # M = I - K H = [[1 - k0, -k0 * x_t], [-k1, 1 - k1 * x_t]]
-        m00 = 1.0 - k0
-        m01 = -k0 * x_t
-        m10 = -k1
-        m11 = 1.0 - k1 * x_t
-
-        # M P_pred M^T + R_eff * (K K^T)
-        mp00 = m00 * p00 + m01 * p01
-        mp01 = m00 * p01 + m01 * p11
-        mp10 = m10 * p00 + m11 * p01
-        mp11 = m10 * p01 + m11 * p11
-
-        new_p00 = mp00 * m00 + mp01 * m01 + r_eff * k0 * k0
-        new_p01 = 0.5 * ((mp00 * m10 + mp01 * m11) + (mp10 * m00 + mp11 * m01)) + r_eff * k0 * k1
-        new_p11 = mp10 * m10 + mp11 * m11 + r_eff * k1 * k1
-
-        self._alpha = alpha_post
-        self._beta = beta_post
-        self._p00 = new_p00
-        self._p01 = new_p01
-        self._p11 = new_p11
-
-        y_post = alpha_post + beta_post * x_t
-        fair_value = math.exp(self._log_f0 + y_pred)
-        fair_value_post = math.exp(self._log_f0 + y_post)
+        y_post = self._alpha + self._beta * x_t
+        fair_value = math.exp(self._log_f0 + y_post)
         basis_res = y_t - y_post
 
         # 3. Causal EWMA volatility updates
@@ -234,16 +259,17 @@ class OnlineCrossAssetKalman:
         self._var_l_slow = (1.0 - w_slow) * self._var_l_slow + w_slow * (dx_cap * dx_cap * inv_dt)
         self._var_l_fast = (1.0 - w_fast) * self._var_l_fast + w_fast * (dx * dx * inv_dt)
         self._var_f_slow = (1.0 - w_slow) * self._var_f_slow + w_slow * (dy * dy * inv_dt)
-        self._var_b_slow = (1.0 - w_slow) * self._var_b_slow + w_slow * (
-            basis_step_innov * basis_step_innov * inv_dt
-        )
 
-        # Multi-step aggregated return correlation (mitigates Epps attenuation)
+        # 4. Refresh-time Epps-resistant aggregated-return update for beta_t and rho_hat
         self._agg_dt += dt_eff
         self._agg_dx += dx
         self._agg_dy += dy
-        if self._agg_dt >= self.corr_agg_s:
+        both_moved = (abs(self._agg_dx) > 1e-12) and (abs(self._agg_dy) > 1e-12)
+        if (self._agg_dt >= self.corr_agg_s and both_moved) or (
+            self._agg_dt >= self.max_refresh_s
+        ):
             inv_agg = 1.0 / self._agg_dt
+            agg_b_innov = self._agg_dy - self._beta * self._agg_dx
             w_agg = 1.0 - math.exp(-_LN2 * self._agg_dt / self.ewma_slow_half_life_s)
             one_m = 1.0 - w_agg
             self._ewma_cov_xy = one_m * self._ewma_cov_xy + w_agg * (
@@ -255,6 +281,18 @@ class OnlineCrossAssetKalman:
             self._ewma_var_y_agg = one_m * self._ewma_var_y_agg + w_agg * (
                 self._agg_dy * self._agg_dy * inv_agg
             )
+            self._var_b_slow = one_m * self._var_b_slow + w_agg * (
+                agg_b_innov * agg_b_innov * inv_agg
+            )
+
+            # Exact Joseph-form measurement update on aggregated return: agg_dy = beta * agg_dx + eps
+            r_ret = self._var_b_slow * self._agg_dt
+            if r_ret < 1e-9:
+                r_ret = 1e-9
+            self._joseph_update(0.0, self._agg_dx, agg_b_innov, r_ret)
+            # Re-anchor alpha locally at x_t so updating beta never causes a spurious level jump
+            self._alpha = y_post - self._beta * x_t
+
             self._agg_dt = 0.0
             self._agg_dx = 0.0
             self._agg_dy = 0.0
@@ -275,10 +313,10 @@ class OnlineCrossAssetKalman:
         self._prev_basis = basis_res
 
         return KalmanSnapshot(
-            alpha_hat=alpha_post,
-            beta_hat=beta_post,
+            alpha_hat=self._alpha,
+            beta_hat=self._beta,
             fair_value=fair_value,
-            fair_value_post=fair_value_post,
+            fair_value_post=fair_value,
             basis_residual_log=basis_res,
             sigma_leader_hat=math.sqrt(self._var_l_slow if self._var_l_slow > 1e-14 else 1e-14),
             sigma_leader_fast_hat=math.sqrt(
@@ -292,7 +330,7 @@ class OnlineCrossAssetKalman:
             basis_kappa_hat=self._basis_kappa_hat,
             leader_jump_z=leader_jump_z,
             basis_shock_z=basis_shock_z,
-            beta_std=math.sqrt(new_p11 if new_p11 > 0.0 else 0.0),
+            beta_std=math.sqrt(self._p11 if self._p11 > 0.0 else 0.0),
         )
 
     def _current_rho(self) -> float:
