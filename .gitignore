@@ -1,0 +1,22 @@
+# Local workspace & scratch
+backlog.md
+tmp/
+.venv/
+venv/
+uv.lock
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
