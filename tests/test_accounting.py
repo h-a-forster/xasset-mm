@@ -179,3 +179,55 @@ def test_adversarial_edge_cases_conserve_pnl_exact(label: str, params: MarketPar
             assert summary.total_pnl == 0.0
             assert summary.n_noise_fills == 0
             assert summary.n_sniper_fills == 0
+
+
+def test_ledger_edge_cases_rebates_zero_final_price_and_guards() -> None:
+    """Negative maker rebates, zero final prices, and standalone fees conserve; invalid inputs raise."""
+    ledger = MultiAssetLedger()
+    fills = [
+        FillEvent(
+            step=0,
+            side=+1,
+            qty=2.0,
+            exec_price=100.0,
+            follower_mid_at_fill=100.5,
+            fundamental_at_fill=100.5,
+            fee=-0.05,  # maker rebate
+            is_sniper=False,
+        )
+    ]
+    ledger.record_step(
+        follower_mid_t=100.5,
+        leader_mid_t=1000.0,
+        follower_mid_next=0.0,
+        leader_mid_next=0.0,
+        fills=fills,
+        delta_q_leader=0.0,
+        leader_tx_cost=0.10,  # fee with zero qty must still be accounted
+        beta_ref=1.0,
+    )
+    summary = ledger.summarize(
+        policy="rebate_zero_px",
+        seed=0,
+        final_follower_mid=0.0,
+        final_leader_mid=0.0,
+        mean_half_spread_bps=5.0,
+        final_beta_hat=1.0,
+        beta_rmse=0.0,
+    )
+    assert summary.leader_tx_costs == pytest.approx(-0.10, abs=1e-12)
+    assert summary.conservation_error < 1e-12
+
+    with pytest.raises(ValueError, match="zero inventory"):
+        MultiAssetLedger(q_follower=1.0)
+    with pytest.raises(ValueError, match="Non-finite"):
+        ledger.record_step(
+            follower_mid_t=float("nan"),
+            leader_mid_t=1000.0,
+            follower_mid_next=100.0,
+            leader_mid_next=1000.0,
+            fills=[],
+            delta_q_leader=0.0,
+            leader_tx_cost=0.0,
+            beta_ref=1.0,
+        )

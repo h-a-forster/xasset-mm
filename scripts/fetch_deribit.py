@@ -26,8 +26,8 @@ def main() -> None:
     parser.add_argument(
         "--minutes",
         type=float,
-        default=50.0,
-        help="Lookback window in minutes (default: 50).",
+        default=45.0,
+        help="Lookback window in minutes (default: 45).",
     )
     args = parser.parse_args()
 

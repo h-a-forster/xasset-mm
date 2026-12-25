@@ -118,13 +118,14 @@ def test_replay_real_tape_sniper_requires_matching_leader_direction() -> None:
     """A downward BTC move must NOT trigger an ETH ask snipe on real-tape replay."""
     from xasset_mm.calibrate import calibrate_from_snapshot, replay_real_tape
 
-    # Construct 30s synthetic tape at 0.5s steps: BTC drops -20 bps at t=10s while ETH jumps +30 bps at t=11s
+    # Construct 30s synthetic tape at 0.5s steps: BTC drops -2 bps at t=10s (passes |ret| >= 1bp,
+    # too small to cross bid) while ETH jumps +30 bps at t=11s (must NOT trigger an ask snipe).
     base_ms = 1_700_000_000_000
     btc_trades = []
     eth_trades = []
     for i in range(61):
         ts = base_ms + i * 500
-        btc_p = 45000.0 * (0.9980 if i >= 20 else 1.0)
+        btc_p = 45000.0 * (0.9998 if i >= 20 else 1.0)
         eth_p = 1500.0 * (1.0030 if i >= 22 else 1.0)
         btc_trades.append({"ts": ts, "p": btc_p, "a": 1.0, "d": "s"})
         eth_trades.append({"ts": ts, "p": eth_p, "a": 1.0, "d": "b"})
@@ -141,3 +142,41 @@ def test_replay_real_tape_sniper_requires_matching_leader_direction() -> None:
     cal = calibrate_from_snapshot(snap)
     res = replay_real_tape(snap, cal, dt=0.5, latency_gap_ms=40.0, seed=1)
     assert res["naive-follower"].n_sniper_fills == 0
+
+
+def test_replay_real_tape_future_shock_cannot_trigger_past_snipes() -> None:
+    """Perturbing ETH prices strictly after t0 must NEVER retroactively trigger snipes at t < t0."""
+    from xasset_mm.calibrate import calibrate_from_snapshot, replay_real_tape
+
+    base_ms = 1_700_000_000_000
+    btc_a, eth_a = [], []
+    btc_b, eth_b = [], []
+    for i in range(61):
+        ts = base_ms + i * 500
+        # Mild +1.5 bps BTC tick at step 38 (t = 19.0s) — too small to clear 3 bps half-spread + 1.5 bps cost
+        btc_p = 45000.0 * (1.00015 if i >= 38 else 1.0)
+        eth_p_a = 1500.0
+        # Tape B has a massive +5% ETH shock strictly in the future at step 42 (t = 21.0s)
+        eth_p_b = 1500.0 * (1.05 if i >= 42 else 1.0)
+        btc_a.append({"ts": ts, "p": btc_p, "a": 1.0, "d": "b"})
+        eth_a.append({"ts": ts, "p": eth_p_a, "a": 1.0, "d": "b"})
+        btc_b.append({"ts": ts, "p": btc_p, "a": 1.0, "d": "b"})
+        eth_b.append({"ts": ts, "p": eth_p_b, "a": 1.0, "d": "b"})
+
+    snap_a = {
+        "leader_instrument": "BTC-PERPETUAL",
+        "follower_instrument": "ETH-PERPETUAL",
+        "start_ts_ms": base_ms,
+        "end_ts_ms": base_ms + 30_000,
+        "duration_s": 30.0,
+        "leader_trades": btc_a,
+        "follower_trades": eth_a,
+    }
+    snap_b = {**snap_a, "leader_trades": btc_b, "follower_trades": eth_b}
+    cal = calibrate_from_snapshot(snap_a)
+    res_a = replay_real_tape(snap_a, cal, dt=0.5, latency_gap_ms=40.0, seed=7)
+    res_b = replay_real_tape(snap_b, cal, dt=0.5, latency_gap_ms=40.0, seed=7)
+
+    for pname in POLICY_NAMES:
+        assert res_a[pname].n_sniper_fills == 0
+        assert res_b[pname].n_sniper_fills == 0, f"Future ETH shock leaked into past snipe for {pname}"

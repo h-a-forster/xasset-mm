@@ -1,8 +1,8 @@
 {
   "leader_instrument": "BTC-PERPETUAL",
   "follower_instrument": "ETH-PERPETUAL",
-  "start_ts_ms": 1797624801339,
-  "end_ts_ms": 1797627481187,
+  "start_ts_ms": 1797624801542,
+  "end_ts_ms": 1797627481184,
   "duration_s": 2679.6419999599457,
   "n_leader_trades": 25768,
   "n_follower_trades": 1947,

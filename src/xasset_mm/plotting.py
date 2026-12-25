@@ -199,14 +199,18 @@ def plot_exp2_latency_cliff(summary: dict[str, Any], out_path: Path) -> None:
     ax1.set_xlabel("Maker - Sniper Latency Gap Δ (ms)")
     ax1.set_ylabel("Session Sharpe Ratio")
     ax1.set_title(f"A. Sharpe Across the Latency Cliff (N={exp2['n_paths']} CRN)")
-    ax1.legend(loc="lower left", fontsize=8.2)
+    y1_lo, y1_hi = ax1.get_ylim()
+    ax1.set_ylim(y1_lo - 0.12 * (y1_hi - y1_lo), y1_hi + 0.08 * (y1_hi - y1_lo))
+    ax1.legend(loc="upper right", fontsize=8.0)
 
     ax2.set_xticks(x)
     ax2.set_xticklabels(x_labels)
     ax2.set_xlabel("Maker - Sniper Latency Gap Δ (ms)")
     ax2.set_ylabel("Sniping Loss Share (% of Spread Capture)")
     ax2.set_title("B. Cross-Venue Sniping Toxicity vs Latency Gap")
-    ax2.legend(loc="upper left", fontsize=8.2)
+    y2_lo, y2_hi = ax2.get_ylim()
+    ax2.set_ylim(y2_lo, y2_hi + 0.24 * (y2_hi - y2_lo))
+    ax2.legend(loc="upper center", ncol=2, fontsize=7.8)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300)
@@ -219,7 +223,11 @@ def plot_exp3_basis_breakdown(summary: dict[str, Any], out_path: Path) -> None:
     exp3 = summary["exp3_basis_breakdown"]
     regimes = exp3["regimes"]
     reg_labels = [
-        r["regime"].replace("rho_", "ρ=").replace("basis_shock", "Basis Shock\n(ρ=0.85)")
+        (
+            f"Basis Shock\n(ρ={r['rho']:.2f})"
+            if r["regime"] == "basis_shock"
+            else r["regime"].replace("rho_", "ρ=")
+        )
         for r in regimes
     ]
     show_policies = ("as-follower", "leader-fv", "leader-xhedge", "full-xdesk")

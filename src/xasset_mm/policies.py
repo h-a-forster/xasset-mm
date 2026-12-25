@@ -195,7 +195,9 @@ class LeaderXHedgePolicy(BasePolicy):
         half_bps = self._clamp_half_spread_bps(self._as_vol_spread_bps(snap.sigma_follower_hat))
 
         # Target full beta-neutral leader hedge position: q_L* = -beta_hat * (q_F * F / L)
-        ideal_leader_qty = -snap.beta_hat * (obs.q_follower * obs.follower_mid / obs.leader_mid)
+        ideal_leader_qty = -snap.beta_hat * (
+            obs.q_follower * obs.follower_mid / max(obs.leader_mid, 1e-12)
+        )
         delta_usd = abs(ideal_leader_qty - obs.q_leader) * obs.leader_mid
         target_leader_qty = (
             ideal_leader_qty if delta_usd >= self.config.min_hedge_trade_usd else obs.q_leader
@@ -213,6 +215,7 @@ class LeaderXHedgePolicy(BasePolicy):
             follower_lot_qty=obs.follower_lot_qty,
             leader_fee_bps=obs.leader_fee_bps,
             latency_gap_ms=obs.latency_gap_ms,
+            latency_jitter_ms=obs.latency_jitter_ms,
         )
         skew_bps = self._multi_asset_skew_bps(obs_hedged, snap, use_multi_asset_grad=True)
 
@@ -263,15 +266,14 @@ class FullXDeskPolicy(BasePolicy):
         # Trust leader-implied FV in proportion to causal R^2 = rho^2, damped during basis shocks
         basis_damp = 1.0 / (1.0 + 1.5 * self._basis_alert)
         fv_weight = max(0.0, min(1.0, (rho_sq / max(rho_sq + 0.08, 1e-6)) * basis_damp))
-        fv_ref = snap.fair_value_post if self._basis_alert > 0.8 else snap.fair_value
-        fv = obs.follower_mid + fv_weight * (fv_ref - obs.follower_mid)
+        fv = obs.follower_mid + fv_weight * (snap.fair_value - obs.follower_mid)
 
         # 3. Cancel-race preemptive latency shield
-        # When maker latency exceeds sniper latency (latency_gap_ms > 0), resting quotes
-        # face sniper win probability p_snipe = Phi(delta / sigma_jit). Preemptively widen
-        # resting quotes by the expected stale-quote drift/jump exposure so resting quotes
-        # remain outside the sniper's profitable strike zone even if a cancel loses the race.
-        p_snipe = _norm_cdf(obs.latency_gap_ms / 8.0)
+        # Resting quotes face sniper win probability p_snipe = Phi(delta / sigma_jit).
+        # Preemptively widen resting quotes smoothly with p_snipe and causal leader vol so
+        # resting prices stay outside the sniper's strike zone even when cancels lose the race.
+        jitter_ms = max(obs.latency_jitter_ms, 1e-6)
+        p_snipe = _norm_cdf(obs.latency_gap_ms / jitter_ms)
         lat_sec = max(obs.latency_gap_ms, 0.0) / 1000.0
         fast_leader_drift_bps = 1.0e4 * snap.beta_hat * snap.sigma_leader_fast_hat * math.sqrt(
             lat_sec + 0.015
@@ -317,7 +319,9 @@ class FullXDeskPolicy(BasePolicy):
             hedge_eff = rho_gate * fee_gate
 
         ideal_leader_qty = (
-            -hedge_eff * snap.beta_hat * (obs.q_follower * obs.follower_mid / obs.leader_mid)
+            -hedge_eff
+            * snap.beta_hat
+            * (obs.q_follower * obs.follower_mid / max(obs.leader_mid, 1e-12))
         )
 
         # Whalley-Wilmott cubic-root no-trade band half-width in leader USD exposure:
@@ -364,6 +368,7 @@ class FullXDeskPolicy(BasePolicy):
             follower_lot_qty=obs.follower_lot_qty,
             leader_fee_bps=obs.leader_fee_bps,
             latency_gap_ms=obs.latency_gap_ms,
+            latency_jitter_ms=obs.latency_jitter_ms,
         )
         skew_bps = self._multi_asset_skew_bps(obs_hedged, snap, use_multi_asset_grad=True)
 

@@ -151,3 +151,180 @@ def test_saved_deribit_snapshot_calibration_and_replay_conservation() -> None:
     assert len(replay) == 5
     for pname, summary in replay.items():
         assert summary.conservation_error < 1e-12, f"{pname} conservation violated on real tape"
+
+
+def test_hayashi_yoshida_correlation_duplicates_and_edge_cases() -> None:
+    """HY correlation yields 1.0 on self with duplicate timestamps and guards NaN/short/constant inputs."""
+    t_dup = np.array([0.0, 1.0, 1.0, 2.0])
+    log_dup = np.array([0.0, 0.01, 0.05, 0.06])
+    _, corr, var_l, var_f = hayashi_yoshida_correlation(t_dup, log_dup, t_dup, log_dup, 0.0)
+    assert corr == pytest.approx(1.0, abs=1e-12)
+    assert var_l == pytest.approx(var_f, abs=1e-15)
+
+    # Constant prices and 1-element arrays yield 0.0 cleanly
+    assert hayashi_yoshida_correlation(
+        np.array([0.0, 1.0, 2.0]), np.zeros(3), np.array([0.0, 1.0, 2.0]), np.zeros(3)
+    )[1] == 0.0
+    assert hayashi_yoshida_correlation(
+        np.array([0.0]), np.array([1.0]), np.array([0.0]), np.array([1.0])
+    ) == (0.0, 0.0, 0.0, 0.0)
+
+    # NaN timestamps/log-prices and mismatched lengths raise ValueError
+    with pytest.raises(ValueError):
+        hayashi_yoshida_covariance(np.array([0.0, np.nan, 2.0]), np.zeros(3), t_dup, log_dup)
+    with pytest.raises(ValueError):
+        hayashi_yoshida_correlation(t_dup, np.array([0.0, np.nan, 0.05, 0.06]), t_dup, log_dup)
+    with pytest.raises(ValueError):
+        hayashi_yoshida_covariance(t_dup[:3], log_dup, t_dup, log_dup)
+
+
+def test_hayashi_yoshida_and_causal_grid_epoch_precision() -> None:
+    """Unix-epoch float64 timestamps match exact zero-based HY and build_causal_grid on non-dyadic steps."""
+    from xasset_mm.calibrate import build_causal_grid
+
+    t0_ms = 1_770_000_000_000
+    rng = np.random.default_rng(7)
+    t_int = np.arange(300) * 100
+    t_zero = t_int / 1000.0
+    t_epoch = (t0_ms + t_int) / 1000.0
+    ll = np.cumsum(rng.normal(0.0, 0.001, 300))
+    lf = np.cumsum(rng.normal(0.0, 0.001, 300))
+    for th in (-0.3, -0.1, 0.0, 0.1, 0.2, 0.3):
+        c_zero = hayashi_yoshida_covariance(t_zero, ll, t_zero, lf, theta_s=th)
+        c_epoch = hayashi_yoshida_covariance(t_epoch, ll, t_epoch, lf, theta_s=th)
+        assert c_epoch == pytest.approx(c_zero, abs=1e-15)
+
+    for off in range(25):
+        ts = (t0_ms + off + np.arange(50) * 100) / 1000.0
+        px = np.arange(50, dtype=np.float64) + 100.0
+        gt, gl, gf = build_causal_grid(ts, px, ts, px, 0.1)
+        assert len(gt) == 50
+        assert np.array_equal(gl, px)
+        assert np.array_equal(gf, px)
+
+
+def test_compute_ccf_short_series_and_nan_guards() -> None:
+    """compute_ccf never fabricates +1.0 on short series and rejects NaN inputs."""
+    r = np.array([0.001, -0.002, 0.0015, -0.0005, 0.002, -0.001])
+    lags, vals = compute_ccf(r, r, dt=0.25, max_lag_s=5.0)
+    # Out-of-range lags (|k| >= len(r)) must be 0.0, never +1.0 from min(1.0, nan)
+    for lag, val in zip(lags, vals, strict=True):
+        if abs(lag) >= len(r) * 0.25 - 1e-9:
+            assert val == 0.0
+
+    with pytest.raises(ValueError):
+        compute_ccf(np.array([0.0, np.nan, 0.1]), np.array([0.0, 0.1, 0.2]), dt=0.25)
+
+
+def test_malformed_tape_and_disjoint_window_guards() -> None:
+    """Malformed prices/sizes, empty tapes, disjoint windows, and invalid dt raise ValueError."""
+    from xasset_mm.calibrate import build_causal_grid, collapse_same_timestamp_trades
+
+    with pytest.raises(ValueError):
+        collapse_same_timestamp_trades([{"ts": 1000, "p": float("nan"), "a": 1.0}])
+    with pytest.raises(ValueError):
+        collapse_same_timestamp_trades([{"ts": 1000, "p": 100.0, "a": float("nan")}])
+    with pytest.raises(ValueError):
+        collapse_same_timestamp_trades([{"ts": 1000, "p": -5.0, "a": 1.0}])
+    with pytest.raises(ValueError):
+        collapse_same_timestamp_trades([{"ts": 1000, "p": 100.0, "a": 0.0}])
+
+    # Disjoint windows
+    t1 = np.linspace(0.0, 10.0, 30)
+    t2 = np.linspace(20.0, 30.0, 30)
+    p = np.full(30, 100.0)
+    with pytest.raises(ValueError, match="no positive overlap"):
+        build_causal_grid(t1, p, t2, p, 0.5)
+    with pytest.raises(ValueError, match="dt must be finite"):
+        build_causal_grid(t1, p, t1, p, 0.0)
+
+    disjoint_snap = {
+        "start_ts_ms": 0,
+        "end_ts_ms": 30_000,
+        "leader_trades": [{"ts": int(t * 1000), "p": 45000.0, "a": 1.0, "d": "b"} for t in t1],
+        "follower_trades": [{"ts": int(t * 1000), "p": 1500.0, "a": 1.0, "d": "b"} for t in t2],
+    }
+    with pytest.raises(ValueError, match="no positive overlap"):
+        calibrate_from_snapshot(disjoint_snap)
+
+
+def test_replay_real_tape_flow_intensity_dt_invariance() -> None:
+    """Uninformed fill count on a steady tape remains consistent across dt=0.25s vs dt=0.5s."""
+    base_ms = 1_700_000_000_000
+    btc_trades = [{"ts": base_ms + i * 250, "p": 45000.0, "a": 1.0, "d": "b"} for i in range(241)]
+    eth_trades = [
+        {"ts": base_ms + i * 250, "p": 1500.0, "a": 1.0, "d": "b" if i % 2 == 0 else "s"}
+        for i in range(241)
+    ]
+    snap = {
+        "leader_instrument": "BTC-PERPETUAL",
+        "follower_instrument": "ETH-PERPETUAL",
+        "start_ts_ms": base_ms,
+        "end_ts_ms": base_ms + 60_000,
+        "duration_s": 60.0,
+        "leader_trades": btc_trades,
+        "follower_trades": eth_trades,
+    }
+    cal = calibrate_from_snapshot(snap)
+    res_250 = replay_real_tape(snap, cal, dt=0.25, seed=42)["naive-follower"]
+    res_500 = replay_real_tape(snap, cal, dt=0.50, seed=42)["naive-follower"]
+    ratio = res_500.n_noise_fills / max(res_250.n_noise_fills, 1)
+    assert 0.65 < ratio < 1.45, f"dt-invariance broken: dt=0.25 -> {res_250.n_noise_fills}, dt=0.50 -> {res_500.n_noise_fills}"
+
+
+def test_fetch_instrument_trades_boundary_pagination_and_api_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pagination retains trades sharing oldest_ts across pages and raises on API error payloads."""
+    import json
+
+    from xasset_mm.calibrate import fetch_instrument_trades
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    pages = [
+        {
+            "result": {
+                "has_more": True,
+                "trades": [
+                    {"trade_id": "t3", "timestamp": 2000, "price": 102.0, "amount": 1.0, "direction": "buy"},
+                    {"trade_id": "t2", "timestamp": 1500, "price": 101.0, "amount": 1.0, "direction": "sell"},
+                ],
+            }
+        },
+        {
+            "result": {
+                "has_more": False,
+                "trades": [
+                    {"trade_id": "t2", "timestamp": 1500, "price": 101.0, "amount": 1.0, "direction": "sell"},
+                    {"trade_id": "t1", "timestamp": 1500, "price": 100.5, "amount": 2.0, "direction": "buy"},
+                ],
+            }
+        },
+    ]
+    cursors: list[str] = []
+
+    def _fake_urlopen(req: object, timeout: float = 15.0) -> _FakeResp:
+        cursors.append(getattr(req, "full_url", ""))
+        return _FakeResp(pages.pop(0))
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    out = fetch_instrument_trades("BTC-PERPETUAL", 1000, 3000, pause_s=0.0)
+    assert len(out) == 3
+    assert "end_timestamp=1500" in cursors[1]
+
+    def _fake_err(req: object, timeout: float = 15.0) -> _FakeResp:
+        return _FakeResp({"error": {"code": 10028, "message": "too_many_requests"}})
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_err)
+    with pytest.raises(RuntimeError, match="Deribit API error"):
+        fetch_instrument_trades("BTC-PERPETUAL", 1000, 3000, pause_s=0.0)

@@ -4,8 +4,8 @@ When two linked assets trade side by side — like Bitcoin and Ethereum perpetua
 
 **What we found:**
 - **Watching the faster asset isn't enough when you are even slightly slower than snipers:** reacting only after a jump loses the cancel race once latency slips past 5–15 milliseconds, so resting quotes must widen *preemptively* based on live jump risk and latency exposure.
-- **Naive continuous cross-hedging destroys returns:** hedging every fill cuts tail risk, but paying fees on hundreds of small rebalances drags returns sharply negative once one-way hedge fees exceed ~1 bp — or whenever correlation breaks down.
-- **Combining a causal fair-value filter, a preemptive latency shield, and a no-trade hedging band wins everywhere:** across 31,200 paired Monte Carlo sessions and a strictly causal 44.7-minute real Deribit trade replay, the full cross-asset desk achieves the highest risk-adjusted return (`+0.85` Sharpe vs `+0.00` blind) while cutting worst-5% tail losses by more than 8x (`-$62.00` vs `-$501.70`).
+- **Naive continuous cross-hedging destroys returns:** hedging every fill cuts tail risk, but paying fees on hundreds of small rebalances underperforms unhedged fair-value quoting past ~1.1 bps, drags returns sharply negative once one-way hedge fees exceed ~2.5 bps, and degrades Sharpe when correlation breaks down or basis shocks hit.
+- **Combining a causal fair-value filter, a preemptive latency shield, and a no-trade hedging band wins everywhere:** across 31,200 paired Monte Carlo sessions and a strictly causal 44.7-minute real Deribit trade replay, the full cross-asset desk achieves the highest risk-adjusted return (`+1.00` Sharpe vs `-0.08` blind) while cutting worst-5% tail losses by more than 11x (`-$50.06` vs `-$566.05`).
 
 <details>
 <summary>Key terms (plain English)</summary>
@@ -29,11 +29,11 @@ Calibrated to live Deribit `BTC-PERPETUAL` (`25,768` trades) and `ETH-PERPETUAL`
 
 | Policy | Mean P&L ($) | Session Sharpe | 5% CVaR ($) | Sniping Loss Share | Mean Leader Tx Costs ($) | Max Conservation Error |
 |---|---:|---:|---:|---:|---:|---:|
-| `naive-follower` | +0.27 | +0.00 | -501.70 | 139.7% | +0.00 | 5.68e-14 |
-| `as-follower` | +7.91 | +0.07 | -309.10 | 104.9% | +0.00 | 2.84e-14 |
-| `leader-fv` | +54.92 | +0.66 | -134.79 | 36.7% | +0.00 | 5.68e-14 |
-| `leader-xhedge` | +12.16 | +0.23 | -100.13 | 36.7% | -41.73 | 3.55e-14 |
-| `full-xdesk` | +37.06 | +0.85 | -62.00 | 41.1% | -3.73 | 2.84e-14 |
+| `naive-follower` | -14.34 | -0.08 | -566.05 | 112.4% | +0.00 | 2.27e-13 |
+| `as-follower` | -3.80 | -0.03 | -381.72 | 98.6% | +0.00 | 5.68e-14 |
+| `leader-fv` | +47.64 | +0.46 | -222.40 | 36.7% | +0.00 | 1.42e-14 |
+| `leader-xhedge` | +14.69 | +0.24 | -134.79 | 36.7% | -38.10 | 5.68e-14 |
+| `full-xdesk` | +42.04 | +1.00 | -50.06 | 39.5% | -2.65 | 1.42e-14 |
 
 ![Nested Policy Ladder and Exact Multi-Asset P&L Attribution](results/figures/fig1_ladder_attribution.png)
 
@@ -53,17 +53,17 @@ Full derivations, all 5 experiment tables, latency-cliff sweeps, correlation/bas
    - Observed follower mid $y_t$ absorbs follower-venue basis moves $db_t$ immediately while converging with finite lag $\tau_{\text{lag}}$ toward leader-induced fundamental moves, creating a physical cross-venue stale-quote window where snipers race maker cancels with latency gap $\Delta = \delta_M - \delta_S$ and jitter $\sigma_{\text{jit}}$.
 
 2. **Strictly Causal Online Joseph-Form Kalman Filter (`src/xasset_mm/kalman.py`)**:
-   - Tracks centered log-price state $\theta_t = [\alpha_t, \beta_t]^\top$ via exact scalar 2×2 Joseph-form updates: per-step basis-intercept tracking with decaying causal leader-staleness observation variance $R_{\text{eff},t} = R_{\text{micro}} + 2 s_t^2$ (absorbing follower basis moves immediately while ignoring stale prints after leader jumps), bounded adaptive basis process noise $Q_\alpha$, refresh-time Epps-resistant aggregated-return updates for $\beta_t$ and $\hat{\rho}_t$, basis AR(1) mean-reversion rate $\hat{\kappa}_b$, and leader-jump / basis-shock z-scores.
+   - Tracks centered log-price state $\theta_t = [\alpha_t, \beta_t]^\top$ via exact scalar 2×2 Joseph-form updates: per-step basis-intercept tracking with decaying causal leader-staleness observation variance $R_{\text{eff},t} = R_{\text{micro}} + 2 s_t^2$ (absorbing follower basis moves immediately while ignoring stale prints after leader jumps), bounded adaptive basis process noise $Q_\alpha$, staleness-aware basis-shock z-scores, refresh-time Epps-resistant aggregated-return updates for $\beta_t$ and $\hat{\rho}_t$, basis AR(1) mean-reversion rate $\hat{\kappa}_b$, and leader-jump z-scores.
 
 3. **Five Strictly Nested Policies (`src/xasset_mm/policies.py`)**:
    - `naive-follower`: Blind to leader; fixed symmetric spread.
    - `as-follower`: Blind to leader; single-asset Avellaneda-Stoikov inventory skew and volatility spread.
    - `leader-fv`: Causal Kalman lead-lag fair value + AS inventory skew (reactive cancel on leader moves).
    - `leader-xhedge`: `leader-fv` + exact multi-asset marginal-variance skew + continuous beta-neutral leader cross-hedge.
-   - `full-xdesk`: `leader-xhedge` + preemptive cancel-race latency shield, basis-shock fair-value damping, correlation-gated Whalley-Wilmott cubic-root no-trade hedge band, and hard inventory cap.
+   - `full-xdesk`: `leader-xhedge` + preemptive cancel-race latency shield, basis-shock fair-value damping, correlation-gated Whalley-Wilmott cubic-root no-trade hedge band, and quoting inventory cap.
 
 4. **Exact Multi-Asset P&L Conservation (`src/xasset_mm/accounting.py`)**:
-   - Enforces the exact algebraic identity on 100% of simulated and replayed paths using telescoping terms and extended-precision `math.fsum` (global max error `1.137e-13 < 1e-12`):
+   - Enforces the exact algebraic identity on 100% of simulated and replayed paths using telescoping terms and extended-precision `math.fsum` (global max error `2.274e-13 < 1e-12`):
      $$\text{Spread Capture} + \text{Adverse Selection} + \text{Follower Sys. MTM} + \text{Leader Hedge P\&L} + \text{Leader Tx Costs} + \text{Basis Residual} \equiv \text{Total P\&L}$$
 
 ---
@@ -110,7 +110,7 @@ xasset-mm/
 │   ├── policies.py                    # Five strictly nested quoting & cross-hedging policies
 │   ├── simulator.py                   # Correlated bivariate lead-lag & cancel-race simulator
 │   └── types.py                       # Typed market, quote, fill, and summary structures
-├── tests/                             # Accounting, Kalman, causality, policy, calibration, and MC tests
+├── tests/                             # Accounting, Kalman, causality, policy, calibration, parity, MC tests
 ├── REPORT.md                          # Full quantitative research report
 └── LICENSE                            # MIT License
 ```

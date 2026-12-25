@@ -44,6 +44,12 @@ class MultiAssetLedger:
     leader_turnover_usd: float = 0.0
     max_abs_follower_usd: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.q_follower != 0.0 or self.q_leader != 0.0:
+            raise ValueError(
+                "MultiAssetLedger must initialize with zero inventory to preserve exact telescoping conservation."
+            )
+
     @property
     def cash(self) -> float:
         return math.fsum(self.cash_terms)
@@ -71,6 +77,18 @@ class MultiAssetLedger:
         Uses exact telescoping term pairs so intermediate ``q_t * P_t`` values cancel
         bit-for-bit under ``math.fsum``, preventing floating-point drift on long paths.
         """
+        for name, val in (
+            ("follower_mid_t", follower_mid_t),
+            ("leader_mid_t", leader_mid_t),
+            ("follower_mid_next", follower_mid_next),
+            ("leader_mid_next", leader_mid_next),
+            ("delta_q_leader", delta_q_leader),
+            ("leader_tx_cost", leader_tx_cost),
+            ("beta_ref", beta_ref),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite {name} passed to MultiAssetLedger.record_step: {val!r}")
+
         q_f_before = self.q_follower
         q_l_before = self.q_leader
 
@@ -78,6 +96,13 @@ class MultiAssetLedger:
         sniping_offset_terms: list[float] = []
 
         for fill in fills:
+            if not (
+                math.isfinite(fill.qty)
+                and math.isfinite(fill.exec_price)
+                and math.isfinite(fill.fundamental_at_fill)
+                and math.isfinite(fill.fee)
+            ):
+                raise ValueError(f"Non-finite FillEvent passed to MultiAssetLedger: {fill!r}")
             signed_qty = fill.side * fill.qty
             cash_exec = -signed_qty * fill.exec_price
             mid_notional = signed_qty * follower_mid_t
@@ -111,11 +136,11 @@ class MultiAssetLedger:
         if delta_q_leader != 0.0:
             lead_cash_trade = -delta_q_leader * leader_mid_t
             self.cash_terms.append(lead_cash_trade)
-            if leader_tx_cost != 0.0:
-                self.cash_terms.append(-leader_tx_cost)
             self.q_leader += delta_q_leader
             self.n_hedge_trades += 1
             self.leader_turnover_usd += abs(delta_q_leader) * leader_mid_t
+        if leader_tx_cost != 0.0:
+            self.cash_terms.append(-leader_tx_cost)
             self.leader_tx_cost_terms.append(-leader_tx_cost)
 
         q_l_after = self.q_leader

@@ -43,23 +43,25 @@ def generate_market_trajectory(params: MarketParams, seed: int) -> MarketTraject
     dt = params.dt
     sqrt_dt = math.sqrt(dt)
 
-    # Pre-draw all random innovations cleanly for deterministic CRN pairing
+    # Pre-draw all fixed-size random innovations first so sweeping jump intensities
+    # never shifts noise/sniper CRN streams.
     z_l = rng.standard_normal(n)
     z_b = rng.standard_normal(n)
     z_m = rng.standard_normal(n)
     z_beta = rng.standard_normal(n)
 
-    # Leader compound-Poisson jumps
-    n_jumps_l = rng.poisson(params.jump_intensity * dt, size=n)
-    j_l = np.zeros(n, dtype=np.float64)
-    nz_l = np.nonzero(n_jumps_l)[0]
-    for idx in nz_l:
-        j_l[idx] = float(rng.normal(0.0, params.jump_std, size=int(n_jumps_l[idx])).sum())
-
     u_noise_bid = rng.random(n)
     u_noise_ask = rng.random(n)
     u_sniper_active = rng.random(n)
     z_sniper_race = rng.standard_normal(n)
+
+    # Leader compound-Poisson jumps
+    j_l = np.zeros(n, dtype=np.float64)
+    if params.jump_intensity > 0.0:
+        n_jumps_l = rng.poisson(params.jump_intensity * dt, size=n)
+        nz_l = np.nonzero(n_jumps_l)[0]
+        for idx in nz_l:
+            j_l[idx] = float(rng.normal(0.0, params.jump_std, size=int(n_jumps_l[idx])).sum())
 
     # Orthogonal basis-shock jumps drawn last so zero-jump and shock regimes share exact CRN streams
     j_b = np.zeros(n, dtype=np.float64)
@@ -179,8 +181,23 @@ def simulate_on_trajectory(
             follower_lot_qty=lot_qty,
             leader_fee_bps=params.leader_fee_bps,
             latency_gap_ms=params.latency_gap_ms,
+            latency_jitter_ms=params.latency_jitter_ms,
         )
         new_quote = policy.step(obs)
+        if not (
+            math.isfinite(new_quote.bid)
+            and math.isfinite(new_quote.ask)
+            and math.isfinite(new_quote.target_leader_qty)
+        ):
+            raise ValueError(f"Non-finite quote emitted at step {t}: {new_quote!r}")
+        if new_quote.bid_active and new_quote.bid <= 0.0:
+            raise ValueError(f"Non-positive active bid at step {t}: {new_quote.bid!r}")
+        if new_quote.ask_active and new_quote.ask <= 0.0:
+            raise ValueError(f"Non-positive active ask at step {t}: {new_quote.ask!r}")
+        if new_quote.bid_active and new_quote.ask_active and new_quote.bid >= new_quote.ask:
+            raise ValueError(
+                f"Crossed or locked active quote at step {t}: bid={new_quote.bid}, ask={new_quote.ask}"
+            )
         if record_quotes:
             quotes_log.append(new_quote)
 
@@ -192,16 +209,22 @@ def simulate_on_trajectory(
         sniped_ask = False
         sniped_bid = False
 
-        # 1. Cross-venue sniper race against resting quote (prev_quote) and new_quote
+        # 1. Cross-venue sniper race against resting quote (prev_quote) and new_quote.
+        #    Requires genuine cross-venue staleness (|F* - F|/F > sniper_edge), so pure
+        #    follower-venue basis moves (where F_mkt absorbs db immediately and F* == F)
+        #    never trigger false cross-venue sniping against blind policies.
         sniper_present = float(trajectory.u_sniper_active[t]) < params.sniper_arrival_prob
         sniper_wins_race = (
             float(trajectory.z_sniper_race[t]) < (params.latency_gap_ms / jitter)
         )
+        leader_stale_up = f_star_t > f_t * (1.0 + sniper_edge)
+        leader_stale_down = f_star_t < f_t * (1.0 - sniper_edge)
 
         if sniper_present:
-            # Check stale resting ask (leader jumped UP -> F* > resting ask + sniper cost)
+            # Check stale resting ask (leader jumped UP -> F* > F + cost and F* > ask + cost)
             if (
-                prev_quote is not None
+                leader_stale_up
+                and prev_quote is not None
                 and prev_quote.ask_active
                 and f_star_t > prev_quote.ask * (1.0 + sniper_edge)
             ):
@@ -239,7 +262,11 @@ def simulate_on_trajectory(
                         )
                     )
                     sniped_ask = True
-            elif new_quote.ask_active and f_star_t > new_quote.ask * (1.0 + sniper_edge):
+            elif (
+                leader_stale_up
+                and new_quote.ask_active
+                and f_star_t > new_quote.ask * (1.0 + sniper_edge)
+            ):
                 # Freshly posted or re-activated ask inside sniper strike zone
                 exec_px = new_quote.ask
                 fills.append(
@@ -256,9 +283,10 @@ def simulate_on_trajectory(
                 )
                 sniped_ask = True
 
-            # Check stale resting bid (leader jumped DOWN -> F* < resting bid - sniper cost)
+            # Check stale resting bid (leader jumped DOWN -> F* < F - cost and F* < bid - cost)
             if (
-                prev_quote is not None
+                leader_stale_down
+                and prev_quote is not None
                 and prev_quote.bid_active
                 and f_star_t < prev_quote.bid * (1.0 - sniper_edge)
             ):
@@ -295,7 +323,11 @@ def simulate_on_trajectory(
                         )
                     )
                     sniped_bid = True
-            elif new_quote.bid_active and f_star_t < new_quote.bid * (1.0 - sniper_edge):
+            elif (
+                leader_stale_down
+                and new_quote.bid_active
+                and f_star_t < new_quote.bid * (1.0 - sniper_edge)
+            ):
                 # Freshly posted or re-activated bid inside sniper strike zone
                 exec_px = new_quote.bid
                 fills.append(

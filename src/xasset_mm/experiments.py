@@ -51,7 +51,7 @@ def aggregate_summaries(summaries: list[PathSummary]) -> dict[str, Any]:
     mean_lead_pnl = float(np.mean([s.leader_hedge_pnl for s in summaries]))
     mean_tx = float(np.mean([s.leader_tx_costs for s in summaries]))
     mean_basis = float(np.mean([s.basis_residual for s in summaries]))
-    sniping_share = abs(mean_adv) / max(mean_spread, 1e-9)
+    sniping_share = max(-mean_adv, 0.0) / max(mean_spread, 1e-9)
 
     max_cons_err = float(max(s.conservation_error for s in summaries))
     pct_conserved = float(

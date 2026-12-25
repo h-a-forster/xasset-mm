@@ -89,25 +89,33 @@ def test_kalman_absorbs_pure_basis_move_without_lag() -> None:
 
 
 def test_kalman_fair_value_beats_blind_mid_on_lead_lag_trajectory() -> None:
-    """Causal Kalman fair value must achieve strictly lower RMSE vs F* than blind F_mkt."""
+    """Post-warmup causal Kalman fair value achieves strictly lower RMSE vs F* than blind F_mkt."""
     from xasset_mm.simulator import generate_market_trajectory
     from xasset_mm.types import MarketParams
 
+    warmup = 200  # allow beta_hat to converge from neutral beta_init=1.0
     for rho in (0.30, 0.85):
         params = MarketParams(horizon_s=300.0, dt=0.25, rho=rho, beta_drift_vol=0.008)
-        traj = generate_market_trajectory(params, seed=10000)
-        kf = OnlineCrossAssetKalman(beta_init=1.0)
-        fvs = np.array(
-            [
-                kf.update(float(traj.leader_mid[t]), float(traj.follower_mid[t]), params.dt).fair_value
-                for t in range(params.n_steps)
-            ],
-            dtype=np.float64,
-        )
-        fstar = traj.follower_fundamental[:-1]
-        fmkt = traj.follower_mid[:-1]
-        rms_fv = float(np.sqrt(np.mean((1e4 * (fvs - fstar) / fstar) ** 2)))
-        rms_mkt = float(np.sqrt(np.mean((1e4 * (fmkt - fstar) / fstar) ** 2)))
+        sq_fv_list: list[float] = []
+        sq_mkt_list: list[float] = []
+        for seed in range(10000, 10005):
+            traj = generate_market_trajectory(params, seed=seed)
+            kf = OnlineCrossAssetKalman(beta_init=1.0)
+            fvs = np.array(
+                [
+                    kf.update(
+                        float(traj.leader_mid[t]), float(traj.follower_mid[t]), params.dt
+                    ).fair_value
+                    for t in range(params.n_steps)
+                ],
+                dtype=np.float64,
+            )
+            fstar = traj.follower_fundamental[warmup:-1]
+            fmkt = traj.follower_mid[warmup:-1]
+            sq_fv_list.append(float(np.mean((1e4 * (fvs[warmup:] - fstar) / fstar) ** 2)))
+            sq_mkt_list.append(float(np.mean((1e4 * (fmkt - fstar) / fstar) ** 2)))
+        rms_fv = math.sqrt(float(np.mean(sq_fv_list)))
+        rms_mkt = math.sqrt(float(np.mean(sq_mkt_list)))
         assert rms_fv < rms_mkt, f"rho={rho}: Kalman FV RMSE {rms_fv:.2f}bp >= blind {rms_mkt:.2f}bp"
 
 
@@ -150,3 +158,92 @@ def test_kalman_real_deribit_beta_not_epps_collapsed() -> None:
     for t in range(len(g_l)):
         last_beta = kf.update(float(g_l[t]), float(g_f[t]), 0.5).beta_hat
     assert 0.55 < last_beta < 1.35, f"Real-tape online beta collapsed to {last_beta:.4f}"
+
+
+def test_kalman_follower_catchup_no_false_basis_shock() -> None:
+    """Normal follower catch-up after a pure leader jump must NOT trip basis_shock_z or unwind hedges."""
+    from xasset_mm.policies import make_policy
+    from xasset_mm.types import Observation
+
+    desk = make_policy("full-xdesk")
+    l0, f0 = 45000.0, 1500.0
+    lot = 1000.0 / f0
+    for s in range(10):
+        desk.step(Observation(s, s * 0.25, 0.25, l0, f0, 2.0, -0.06, lot, 2.0, 5.0))
+
+    # Pure +30 bps leader jump while follower is momentarily stale
+    l1 = l0 * math.exp(0.0030)
+    q10 = desk.step(Observation(10, 2.50, 0.25, l1, f0, 2.0, -0.06, lot, 2.0, 5.0))
+    assert desk._basis_alert == 0.0
+    assert q10.fair_value > f0 * 1.0020
+
+    # Next step: leader flat, follower legitimately converges halfway toward leader
+    f1 = f0 * math.exp(0.0030 * (1.0 - math.exp(-0.25 / 0.40)))
+    q11 = desk.step(Observation(11, 2.75, 0.25, l1, f1, 2.0, -0.06, lot, 2.0, 5.0))
+    assert desk._basis_alert < 0.5, f"False basis alert on normal catch-up: {desk._basis_alert}"
+    assert q11.fair_value > f1 + 1.0
+    assert q11.target_leader_qty <= -0.04, f"Cross-hedge wrongly unwound: {q11.target_leader_qty}"
+
+    # Genuine orthogonal +35 bps follower basis shock (leader quiet, no staleness) MUST trigger
+    kf_shock = OnlineCrossAssetKalman(beta_init=1.0)
+    for _ in range(10):
+        kf_shock.update(l0, f0, 0.25)
+    snap_shock = kf_shock.update(l0, f0 * math.exp(0.0035), 0.25)
+    assert snap_shock.basis_shock_z > 5.0
+
+
+def test_kalman_basis_kappa_hat_tracks_reversion_and_handles_dt_zero() -> None:
+    """basis_kappa_hat tracks OU mean-reversion scale and never explodes on dt == 0."""
+    from xasset_mm.simulator import generate_market_trajectory
+    from xasset_mm.types import MarketParams
+
+    params = MarketParams(horizon_s=300.0, dt=0.25, rho=0.85, kappa_basis=0.015)
+    traj = generate_market_trajectory(params, seed=10000)
+    kf = OnlineCrossAssetKalman(beta_init=1.0)
+    kappas = [
+        kf.update(float(traj.leader_mid[t]), float(traj.follower_mid[t]), 0.25).basis_kappa_hat
+        for t in range(params.n_steps)
+    ]
+    med_kappa = float(np.median(kappas[200:]))
+    assert 0.002 < med_kappa < 0.20, f"Miscalibrated basis_kappa_hat median={med_kappa}"
+
+    # Simultaneous tick (dt == 0.0) must not explode basis_kappa_hat or variances
+    snap_zero = kf.update(float(traj.leader_mid[-1]), float(traj.follower_mid[-1]), 0.0)
+    assert snap_zero.basis_kappa_hat == kappas[-1]
+    assert math.isfinite(snap_zero.fair_value)
+
+
+def test_kalman_low_vol_rho_hat_no_floor_collapse() -> None:
+    """Low-vol regime (sigma ~ 2.5e-5) must not suffer O(sigma^4) floor attenuation in rho_hat."""
+    rng = np.random.default_rng(7)
+    kf = OnlineCrossAssetKalman(init_sigma_leader=2.5e-5, init_sigma_follower=2.5e-5)
+    xl = yf = 0.0
+    snap = kf.update(45000.0, 1500.0, 0.25)
+    for _ in range(1200):
+        z1, z2 = rng.standard_normal(2)
+        dx = 2.5e-5 * 0.5 * z1
+        dy = 2.5e-5 * 0.5 * (0.9 * z1 + math.sqrt(1.0 - 0.81) * z2)
+        xl += dx
+        yf += dy
+        snap = kf.update(45000.0 * math.exp(xl), 1500.0 * math.exp(yf), 0.25)
+    assert snap.rho_hat > 0.80, f"Low-vol rho_hat collapsed to {snap.rho_hat:.4f}"
+
+
+def test_kalman_input_validation_guards() -> None:
+    """Kalman rejects NaN/Inf/non-positive prices, negative dt/variances, and clamps beta_init."""
+    import pytest
+
+    kf_clamped = OnlineCrossAssetKalman(beta_init=5.0, beta_min=0.0, beta_max=3.0)
+    snap0 = kf_clamped.update(45000.0, 1500.0, 0.25)
+    assert snap0.beta_hat == 3.0
+
+    with pytest.raises(ValueError):
+        OnlineCrossAssetKalman(obs_noise_var=-1e-4)
+    with pytest.raises(ValueError):
+        kf_clamped.update(float("nan"), 1500.0, 0.25)
+    with pytest.raises(ValueError):
+        kf_clamped.update(45000.0, float("inf"), 0.25)
+    with pytest.raises(ValueError):
+        kf_clamped.update(45000.0, -50.0, 0.25)
+    with pytest.raises(ValueError):
+        kf_clamped.update(45000.0, 1500.0, -0.1)

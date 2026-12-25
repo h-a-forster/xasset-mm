@@ -72,6 +72,51 @@ class OnlineCrossAssetKalman:
         init_sigma_follower: float = 0.00024,
         init_rho: float = 0.80,
     ) -> None:
+        for name, val in (
+            ("beta_init", beta_init),
+            ("q_alpha_per_s", q_alpha_per_s),
+            ("q_beta_per_s", q_beta_per_s),
+            ("obs_noise_var", obs_noise_var),
+            ("p_alpha_init", p_alpha_init),
+            ("p_beta_init", p_beta_init),
+            ("beta_min", beta_min),
+            ("beta_max", beta_max),
+            ("ewma_slow_half_life_s", ewma_slow_half_life_s),
+            ("ewma_fast_half_life_s", ewma_fast_half_life_s),
+            ("corr_agg_s", corr_agg_s),
+            ("max_refresh_s", max_refresh_s),
+            ("stale_tau_s", stale_tau_s),
+            ("q_alpha_max_per_s", q_alpha_max_per_s),
+            ("init_sigma_leader", init_sigma_leader),
+            ("init_sigma_follower", init_sigma_follower),
+            ("init_rho", init_rho),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite, got {val!r}")
+        if (
+            q_alpha_per_s < 0.0
+            or q_beta_per_s < 0.0
+            or obs_noise_var < 0.0
+            or p_alpha_init < 0.0
+            or p_beta_init < 0.0
+        ):
+            raise ValueError("Kalman variances (q_*, obs_noise_var, p_*_init) must be >= 0")
+        if beta_min > beta_max:
+            raise ValueError(f"beta_min ({beta_min}) must be <= beta_max ({beta_max})")
+        if (
+            ewma_slow_half_life_s <= 0.0
+            or ewma_fast_half_life_s <= 0.0
+            or corr_agg_s <= 0.0
+            or max_refresh_s < corr_agg_s
+            or stale_tau_s <= 0.0
+            or q_alpha_max_per_s < q_alpha_per_s
+            or init_sigma_leader <= 0.0
+            or init_sigma_follower <= 0.0
+        ):
+            raise ValueError("Kalman timescale and initial volatility parameters must be positive")
+        if not (-1.0 < init_rho < 1.0):
+            raise ValueError(f"init_rho must be in (-1, 1), got {init_rho}")
+
         self.q_alpha_per_s = q_alpha_per_s
         self.q_beta_per_s = q_beta_per_s
         self.obs_noise_var = obs_noise_var
@@ -89,12 +134,15 @@ class OnlineCrossAssetKalman:
         self._log_f0 = 0.0
         self._prev_x = 0.0
         self._prev_y = 0.0
-        self._prev_basis = 0.0
+        self._prev_alpha_dev = 0.0
+        self._alpha_mean_ewma = 0.0
+        self._dt_ar_ewma = 0.25
+        self._dt_ar_init = False
         self._stale_var = 0.0
 
         # Scalar state theta = [alpha, beta] and symmetric 2x2 covariance P
         self._alpha = 0.0
-        self._beta = float(beta_init)
+        self._beta = float(max(beta_min, min(beta_max, beta_init)))
         self._p00 = float(p_alpha_init)
         self._p01 = 0.0
         self._p11 = float(p_beta_init)
@@ -180,8 +228,15 @@ class OnlineCrossAssetKalman:
 
     def update(self, leader_mid: float, follower_mid: float, dt: float) -> KalmanSnapshot:
         """Ingest public prints (leader_mid, follower_mid) causally and emit snapshot."""
-        log_l = math.log(leader_mid if leader_mid > 1e-12 else 1e-12)
-        log_f = math.log(follower_mid if follower_mid > 1e-12 else 1e-12)
+        if not (math.isfinite(leader_mid) and leader_mid > 0.0):
+            raise ValueError(f"leader_mid must be finite and > 0, got {leader_mid!r}")
+        if not (math.isfinite(follower_mid) and follower_mid > 0.0):
+            raise ValueError(f"follower_mid must be finite and > 0, got {follower_mid!r}")
+        if not (math.isfinite(dt) and dt >= 0.0):
+            raise ValueError(f"dt must be finite and >= 0, got {dt!r}")
+
+        log_l = math.log(leader_mid)
+        log_f = math.log(follower_mid)
 
         if not self._initialized:
             self._initialized = True
@@ -189,7 +244,8 @@ class OnlineCrossAssetKalman:
             self._log_f0 = log_f
             self._prev_x = 0.0
             self._prev_y = 0.0
-            self._prev_basis = 0.0
+            self._prev_alpha_dev = 0.0
+            self._alpha_mean_ewma = 0.0
             self._stale_var = 0.0
             return KalmanSnapshot(
                 alpha_hat=self._alpha,
@@ -208,21 +264,44 @@ class OnlineCrossAssetKalman:
                 beta_std=math.sqrt(self._p11 if self._p11 > 0.0 else 0.0),
             )
 
-        dt_eff = dt if dt > 1e-4 else 1e-4
         x_t = log_l - self._log_l0
         y_t = log_f - self._log_f0
+
+        # Simultaneous tick (dt == 0): evaluate fair value causally without inflating 1/dt rates
+        if dt <= 0.0:
+            y_post = self._alpha + self._beta * x_t
+            fair_value = math.exp(self._log_f0 + y_post)
+            return KalmanSnapshot(
+                alpha_hat=self._alpha,
+                beta_hat=self._beta,
+                fair_value=fair_value,
+                fair_value_post=fair_value,
+                basis_residual_log=y_t - y_post,
+                sigma_leader_hat=math.sqrt(self._var_l_slow if self._var_l_slow > 1e-14 else 1e-14),
+                sigma_leader_fast_hat=math.sqrt(
+                    self._var_l_fast if self._var_l_fast > 1e-14 else 1e-14
+                ),
+                sigma_follower_hat=math.sqrt(
+                    self._var_f_slow if self._var_f_slow > 1e-14 else 1e-14
+                ),
+                sigma_basis_hat=math.sqrt(self._var_b_slow if self._var_b_slow > 1e-14 else 1e-14),
+                rho_hat=self._current_rho(),
+                basis_kappa_hat=self._basis_kappa_hat,
+                leader_jump_z=0.0,
+                basis_shock_z=0.0,
+                beta_std=math.sqrt(self._p11 if self._p11 > 0.0 else 0.0),
+            )
+
+        dt_eff = dt if dt > 1e-4 else 1e-4
         dx = x_t - self._prev_x
         dy = y_t - self._prev_y
 
-        # Strictly causal z-scores computed BEFORE updating volatility estimates
+        # Strictly causal leader jump z-score BEFORE updating volatility estimates
         vl_step = self._var_l_slow * dt_eff
         vb_step = self._var_b_slow * dt_eff
         sigma_l_step = math.sqrt(vl_step if vl_step > 1e-14 else 1e-14)
-        sigma_b_step = math.sqrt(vb_step if vb_step > 1e-14 else 1e-14)
         beta_prior = self._beta
         leader_jump_z = abs(dx) / sigma_l_step
-        basis_step_innov = dy - beta_prior * dx
-        basis_shock_z = abs(basis_step_innov) / sigma_b_step
 
         # Causal decaying expected leader-driven staleness variance
         stale_decay = math.exp(-2.0 * dt_eff / self.stale_tau_s)
@@ -243,6 +322,13 @@ class OnlineCrossAssetKalman:
         y_pred = self._alpha + self._beta * x_t
         innov = y_t - y_pred
         r_eff = self.obs_noise_var + 2.0 * self._stale_var
+
+        # Staleness-aware basis shock z-score: normal follower convergence toward y_pred
+        # after a leader jump stays within sqrt(vb_step + 2 * stale_var) and never fires
+        # a false basis alert, whereas an orthogonal follower basis jump fires cleanly.
+        basis_shock_var = vb_step + 2.0 * self._stale_var + self.obs_noise_var
+        basis_shock_z = abs(innov) / math.sqrt(basis_shock_var if basis_shock_var > 1e-14 else 1e-14)
+
         self._joseph_update(1.0, 0.0, innov, r_eff)
 
         y_post = self._alpha + self._beta * x_t
@@ -297,20 +383,30 @@ class OnlineCrossAssetKalman:
             self._agg_dx = 0.0
             self._agg_dy = 0.0
 
-        # Online basis AR(1) mean-reversion rate estimate
+        # Online basis AR(1) mean-reversion rate estimate on tracked log-basis state alpha_hat
+        w_mean = 1.0 - math.exp(-_LN2 * dt_eff / 180.0)
+        self._alpha_mean_ewma = (1.0 - w_mean) * self._alpha_mean_ewma + w_mean * self._alpha
+        alpha_dev = self._alpha - self._alpha_mean_ewma
+
         decay_ar = math.exp(-_LN2 * dt_eff / 45.0)
-        self._basis_num = decay_ar * self._basis_num + self._prev_basis * basis_res
-        self._basis_den = decay_ar * self._basis_den + self._prev_basis * self._prev_basis
-        phi_hat = self._basis_num / (self._basis_den if self._basis_den > 1e-12 else 1e-12)
-        if phi_hat < 0.05:
-            phi_hat = 0.05
-        elif phi_hat > 0.9995:
-            phi_hat = 0.9995
-        self._basis_kappa_hat = -math.log(phi_hat) * inv_dt
+        if not self._dt_ar_init:
+            self._dt_ar_ewma = dt_eff
+            self._dt_ar_init = True
+        else:
+            self._dt_ar_ewma = decay_ar * self._dt_ar_ewma + (1.0 - decay_ar) * dt_eff
+        self._basis_num = decay_ar * self._basis_num + self._prev_alpha_dev * alpha_dev
+        self._basis_den = decay_ar * self._basis_den + self._prev_alpha_dev * self._prev_alpha_dev
+        if self._basis_den > 1e-12:
+            phi_hat = self._basis_num / self._basis_den
+            if phi_hat < 0.05:
+                phi_hat = 0.05
+            elif phi_hat > 0.9995:
+                phi_hat = 0.9995
+            self._basis_kappa_hat = -math.log(phi_hat) / max(self._dt_ar_ewma, 1e-4)
 
         self._prev_x = x_t
         self._prev_y = y_t
-        self._prev_basis = basis_res
+        self._prev_alpha_dev = alpha_dev
 
         return KalmanSnapshot(
             alpha_hat=self._alpha,
@@ -335,7 +431,9 @@ class OnlineCrossAssetKalman:
 
     def _current_rho(self) -> float:
         prod = self._ewma_var_x_agg * self._ewma_var_y_agg
-        denom = math.sqrt(prod if prod > 1e-18 else 1e-18)
+        if prod <= 0.0:
+            return 0.0
+        denom = math.sqrt(prod if prod > 1e-32 else 1e-32)
         raw = self._ewma_cov_xy / denom
         if raw > 0.995:
             return 0.995

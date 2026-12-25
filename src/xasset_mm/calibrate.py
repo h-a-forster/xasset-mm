@@ -74,6 +74,9 @@ def fetch_instrument_trades(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
 
+        if "error" in payload and payload["error"] is not None:
+            raise RuntimeError(f"Deribit API error for {instrument_name}: {payload['error']}")
+
         result = payload.get("result", {})
         trades = result.get("trades", [])
         if not trades:
@@ -84,20 +87,29 @@ def fetch_instrument_trades(
         for tr in trades:
             tid = str(tr["trade_id"])
             ts = int(tr["timestamp"])
+            px = float(tr["price"])
+            amt = float(tr["amount"])
+            direction = tr.get("direction")
+            if not (math.isfinite(px) and px > 0.0 and math.isfinite(amt) and amt > 0.0):
+                continue
+            if direction not in ("buy", "sell"):
+                continue
             if ts < oldest_ts:
                 oldest_ts = ts
             if tid not in collected:
                 collected[tid] = {
                     "ts": ts,
-                    "p": float(tr["price"]),
-                    "a": float(tr["amount"]),
-                    "d": "b" if tr.get("direction") == "buy" else "s",
+                    "p": px,
+                    "a": amt,
+                    "d": "b" if direction == "buy" else "s",
                 }
                 new_added += 1
 
         if not result.get("has_more", False) or new_added == 0:
             break
-        cursor_end = oldest_ts - 1
+        # Keep oldest_ts inclusive when moving backwards so boundary-millisecond trades
+        # split across 1000-trade pages are not skipped (deduplicated via trade_id).
+        cursor_end = oldest_ts if oldest_ts < cursor_end else oldest_ts - 1
         if pause_s > 0.0:
             time.sleep(pause_s)
 
@@ -131,8 +143,18 @@ def fetch_deribit_snapshot(
     # Align to overlapping time window so both series cover identical wall-clock bounds
     overlap_start = max(btc_trades[0]["ts"], eth_trades[0]["ts"])
     overlap_end = min(btc_trades[-1]["ts"], eth_trades[-1]["ts"])
+    if overlap_end <= overlap_start:
+        raise RuntimeError(
+            f"Deribit BTC/ETH trade windows do not overlap: "
+            f"overlap_start={overlap_start}, overlap_end={overlap_end}"
+        )
     btc_trades = [t for t in btc_trades if overlap_start <= t["ts"] <= overlap_end]
     eth_trades = [t for t in eth_trades if overlap_start <= t["ts"] <= overlap_end]
+    if not btc_trades or not eth_trades:
+        raise RuntimeError(
+            f"Deribit overlapping window has insufficient trades: "
+            f"BTC={len(btc_trades)}, ETH={len(eth_trades)}"
+        )
 
     snapshot = {
         "source": "deribit_public_rest",
@@ -161,22 +183,33 @@ def collapse_same_timestamp_trades(
     if not trades:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
+    # Validate trade records before sorting/aggregating so NaN/Inf/non-positive prints fail loudly
+    parsed: list[tuple[int, float, float]] = []
+    for idx, tr in enumerate(trades):
+        raw_ts = tr["ts"]
+        if isinstance(raw_ts, float) and not math.isfinite(raw_ts):
+            raise ValueError(f"Non-finite timestamp at trade index {idx}: {raw_ts!r}")
+        ts = int(raw_ts)
+        p = float(tr["p"])
+        a_raw = tr.get("a", 1.0)
+        a = float(a_raw)
+        if not (math.isfinite(p) and p > 0.0):
+            raise ValueError(f"Invalid trade price at index {idx}: {p!r}")
+        if not (math.isfinite(a) and a > 0.0):
+            raise ValueError(f"Invalid trade amount at index {idx}: {a!r}")
+        parsed.append((ts, p, a))
+
     # Guarantee chronological ordering without mutating the caller's list
-    is_sorted = all(
-        int(trades[i]["ts"]) <= int(trades[i + 1]["ts"]) for i in range(len(trades) - 1)
-    )
-    ordered = trades if is_sorted else sorted(trades, key=lambda r: int(r["ts"]))
+    is_sorted = all(parsed[i][0] <= parsed[i + 1][0] for i in range(len(parsed) - 1))
+    ordered = parsed if is_sorted else sorted(parsed, key=lambda r: r[0])
 
     ts_list: list[float] = []
     px_list: list[float] = []
-    cur_ts = int(ordered[0]["ts"])
+    cur_ts = ordered[0][0]
     w_sum = 0.0
     pw_sum = 0.0
 
-    for tr in ordered:
-        ts = int(tr["ts"])
-        p = float(tr["p"])
-        a = max(float(tr.get("a", 1.0)), 1e-9)
+    for ts, p, a in ordered:
         if ts == cur_ts:
             w_sum += a
             pw_sum += p * a
@@ -207,29 +240,52 @@ def hayashi_yoshida_covariance(
     Positive ``theta_s > 0`` shifts the leader forward in time, so a peak at
     ``theta_s > 0`` indicates that the leader leads the follower by ``theta_s`` seconds.
     """
+    if len(t_leader) != len(log_leader) or len(t_follower) != len(log_follower):
+        raise ValueError("Timestamp and log-price arrays must have matching lengths.")
+    if not math.isfinite(theta_s):
+        raise ValueError(f"theta_s must be finite, got {theta_s!r}")
+    if (
+        not np.all(np.isfinite(t_leader))
+        or not np.all(np.isfinite(log_leader))
+        or not np.all(np.isfinite(t_follower))
+        or not np.all(np.isfinite(log_follower))
+    ):
+        raise ValueError("Inputs to hayashi_yoshida_covariance must be finite.")
     if len(t_leader) < 2 or len(t_follower) < 2:
         return 0.0
     if np.any(np.diff(t_leader) < 0.0) or np.any(np.diff(t_follower) < 0.0):
         raise ValueError("Timestamps passed to hayashi_yoshida_covariance must be non-decreasing.")
 
-    a = t_leader[:-1] + theta_s
-    b = t_leader[1:] + theta_s
-    s_start = t_follower[:-1]
-    s_end = t_follower[1:]
+    # Re-zero to a common origin to avoid epoch-scale float64 ULP loss on non-dyadic theta_s
+    t0 = min(float(t_leader[0]), float(t_follower[0]))
+    tl_rel = t_leader - t0
+    tf_rel = t_follower - t0
+    # When inputs are Unix-epoch float64 seconds (~1e9, ULP ~2.4e-7s), round relative
+    # timestamps to 1e-6s (1 microsecond) to eliminate epoch representation jitter on exact ties.
+    if abs(t0) > 1.0e6:
+        tl_rel = np.round(tl_rel, 6)
+        tf_rel = np.round(tf_rel, 6)
 
+    a = tl_rel[:-1] + theta_s
+    b = tl_rel[1:] + theta_s
+    s_start = tf_rel[:-1]
+    s_end = tf_rel[1:]
+
+    # Use a tiny tie-breaking tolerance strictly smaller than 1e-6s when shifting by non-dyadic theta
+    tol = 1.0e-11
     # Zero-length intervals (t, t] are empty sets and contribute zero overlap by definition
-    r_l = np.where(b > a, np.diff(log_leader), 0.0)
-    r_f = np.where(s_end > s_start, np.diff(log_follower), 0.0)
+    r_l = np.where(b > a + tol, np.diff(log_leader), 0.0)
+    r_f = np.where(s_end > s_start + tol, np.diff(log_follower), 0.0)
 
     # Follower interval k overlaps (a_i, b_i] iff s_end[k] > a_i AND s_start[k] < b_i
-    j_start = np.searchsorted(s_end, a, side="right")
-    j_end = np.searchsorted(s_start, b, side="left")
+    j_start = np.searchsorted(s_end, a + tol, side="right")
+    j_end = np.searchsorted(s_start, b - tol, side="left")
 
     csum_f = np.empty(len(r_f) + 1, dtype=np.float64)
     csum_f[0] = 0.0
     np.cumsum(r_f, out=csum_f[1:])
 
-    valid = (b > a) & (j_end > j_start)
+    valid = (b > a + tol) & (j_end > j_start)
     if not np.any(valid):
         return 0.0
     overlap_sum = csum_f[j_end[valid]] - csum_f[j_start[valid]]
@@ -244,13 +300,19 @@ def hayashi_yoshida_correlation(
     theta_s: float = 0.0,
 ) -> tuple[float, float, float, float]:
     """Return (hy_cov, hy_corr, hy_var_leader, hy_var_follower) at lead-lag shift theta_s."""
-    r_l = np.diff(log_leader)
-    r_f = np.diff(log_follower)
+    cov = hayashi_yoshida_covariance(t_leader, log_leader, t_follower, log_follower, theta_s=theta_s)
+    if len(t_leader) < 2 or len(t_follower) < 2:
+        return 0.0, 0.0, 0.0, 0.0
+    # Match covariance convention: zero-length duplicate-timestamp intervals contribute zero
+    r_l = np.where(np.diff(t_leader) > 0.0, np.diff(log_leader), 0.0)
+    r_f = np.where(np.diff(t_follower) > 0.0, np.diff(log_follower), 0.0)
     var_l = float(math.fsum((r_l * r_l).tolist()))
     var_f = float(math.fsum((r_f * r_f).tolist()))
-    cov = hayashi_yoshida_covariance(t_leader, log_leader, t_follower, log_follower, theta_s=theta_s)
-    denom = math.sqrt(max(var_l * var_f, 1e-30))
-    corr = max(-1.0, min(1.0, cov / denom)) if denom > 0 else 0.0
+    if var_l <= 0.0 or var_f <= 0.0:
+        return cov, 0.0, var_l, var_f
+    denom = math.sqrt(var_l * var_f)
+    raw = cov / denom if denom > 0.0 else 0.0
+    corr = max(-1.0, min(1.0, raw)) if math.isfinite(raw) else 0.0
     return cov, corr, var_l, var_f
 
 
@@ -262,14 +324,51 @@ def build_causal_grid(
     dt: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build strictly causal forward-filled (grid_t, leader_grid, follower_grid)."""
+    if not (math.isfinite(dt) and dt > 0.0):
+        raise ValueError(f"dt must be finite and > 0, got {dt!r}")
+    if len(t_leader) == 0 or len(t_follower) == 0:
+        raise ValueError("Cannot build causal grid from empty trade series.")
+    if len(t_leader) != len(p_leader) or len(t_follower) != len(p_follower):
+        raise ValueError("Timestamp and price arrays must have matching lengths.")
+    if (
+        not np.all(np.isfinite(t_leader))
+        or not np.all(np.isfinite(p_leader))
+        or not np.all(np.isfinite(t_follower))
+        or not np.all(np.isfinite(p_follower))
+    ):
+        raise ValueError("Inputs to build_causal_grid must be finite.")
+    if np.any(p_leader <= 0.0) or np.any(p_follower <= 0.0):
+        raise ValueError("Prices passed to build_causal_grid must be strictly positive.")
+    if np.any(np.diff(t_leader) < 0.0) or np.any(np.diff(t_follower) < 0.0):
+        raise ValueError("Timestamps passed to build_causal_grid must be non-decreasing.")
+
     t_start = max(float(t_leader[0]), float(t_follower[0]))
     t_end = min(float(t_leader[-1]), float(t_follower[-1]))
-    n_grid = int(math.floor((t_end - t_start) / dt)) + 1
-    grid_t = t_start + np.arange(n_grid, dtype=np.float64) * dt
+    if t_end <= t_start:
+        raise ValueError(
+            f"Leader and follower time series have no positive overlap: "
+            f"t_start={t_start}, t_end={t_end}"
+        )
 
-    # Strictly causal: index of last trade with timestamp <= grid_t
-    idx_l = np.clip(np.searchsorted(t_leader, grid_t, side="right") - 1, 0, len(p_leader) - 1)
-    idx_f = np.clip(np.searchsorted(t_follower, grid_t, side="right") - 1, 0, len(p_follower) - 1)
+    # Re-zero to t_start with ULP-aware tolerance so non-dyadic dt (e.g. 0.1s)
+    # at Unix epoch scale (~1e9s, ULP ~2.4e-7s) never drops exact-boundary points or prints.
+    span = t_end - t_start
+    tl_rel = t_leader - t_start
+    tf_rel = t_follower - t_start
+    if max(abs(t_start), abs(t_end)) > 1.0e6:
+        span = round(span, 6)
+        tl_rel = np.round(tl_rel, 6)
+        tf_rel = np.round(tf_rel, 6)
+    eps = 1.0e-9
+    n_grid = int(math.floor(span / dt + eps)) + 1
+    grid_rel = np.arange(n_grid, dtype=np.float64) * dt
+
+    # Strictly causal: index of last trade with timestamp <= grid_t (up to float64 rounding eps)
+    idx_l = np.clip(np.searchsorted(tl_rel, grid_rel + eps, side="right") - 1, 0, len(p_leader) - 1)
+    idx_f = np.clip(
+        np.searchsorted(tf_rel, grid_rel + eps, side="right") - 1, 0, len(p_follower) - 1
+    )
+    grid_t = t_start + grid_rel
     return grid_t, p_leader[idx_l], p_follower[idx_f]
 
 
@@ -283,25 +382,42 @@ def compute_ccf(
 
     Positive tau > 0 means leader leads follower by tau seconds.
     """
+    if not (math.isfinite(dt) and dt > 0.0) or not (math.isfinite(max_lag_s) and max_lag_s >= 0.0):
+        raise ValueError("dt must be > 0 and max_lag_s must be >= 0 (finite).")
+    if len(r_leader) != len(r_follower):
+        raise ValueError("Return arrays passed to compute_ccf must have matching lengths.")
+    if not np.all(np.isfinite(r_leader)) or not np.all(np.isfinite(r_follower)):
+        raise ValueError("Return arrays passed to compute_ccf must be finite.")
+
     max_k = int(round(max_lag_s / dt))
     lags: list[float] = []
     vals: list[float] = []
+
+    n = len(r_leader)
+    if n < 2:
+        for k in range(-max_k, max_k + 1):
+            lags.append(round(k * dt, 6))
+            vals.append(0.0)
+        return lags, vals
 
     rl = r_leader - np.mean(r_leader)
     rf = r_follower - np.mean(r_follower)
     std_l = float(np.std(rl))
     std_f = float(np.std(rf))
-    denom = max(std_l * std_f, 1e-30)
+    denom = std_l * std_f
 
     for k in range(-max_k, max_k + 1):
         lags.append(round(k * dt, 6))
+        if denom <= 1e-30 or abs(k) >= n:
+            vals.append(0.0)
+            continue
         if k > 0:
             c = float(np.mean(rl[:-k] * rf[k:])) / denom
         elif k < 0:
             c = float(np.mean(rl[-k:] * rf[:k])) / denom
         else:
             c = float(np.mean(rl * rf)) / denom
-        vals.append(max(-1.0, min(1.0, c)))
+        vals.append(max(-1.0, min(1.0, c)) if math.isfinite(c) else 0.0)
     return lags, vals
 
 
@@ -316,7 +432,12 @@ def calibrate_from_snapshot(snapshot: dict[str, Any]) -> CalibrationResult:
     log_f = np.log(p_f)
     t_start = max(float(t_l[0]), float(t_f[0]))
     t_end = min(float(t_l[-1]), float(t_f[-1]))
-    duration_s = max(t_end - t_start, 1.0)
+    if t_end <= t_start:
+        raise ValueError(
+            f"Leader and follower snapshots have no positive overlap: "
+            f"t_start={t_start}, t_end={t_end}"
+        )
+    duration_s = t_end - t_start
 
     # 1. Exact Hayashi-Yoshida covariance, correlation, beta at theta = 0
     hy_cov, hy_corr, hy_var_l, hy_var_f = hayashi_yoshida_correlation(t_l, log_l, t_f, log_f, 0.0)
@@ -433,8 +554,8 @@ def calibrate_from_snapshot(snapshot: dict[str, Any]) -> CalibrationResult:
     return CalibrationResult(
         leader_instrument=str(snapshot.get("leader_instrument", "BTC-PERPETUAL")),
         follower_instrument=str(snapshot.get("follower_instrument", "ETH-PERPETUAL")),
-        start_ts_ms=int(snapshot["start_ts_ms"]),
-        end_ts_ms=int(snapshot["end_ts_ms"]),
+        start_ts_ms=int(round(t_start * 1000.0)),
+        end_ts_ms=int(round(t_end * 1000.0)),
         duration_s=duration_s,
         n_leader_trades=len(snapshot["leader_trades"]),
         n_follower_trades=len(snapshot["follower_trades"]),
@@ -513,12 +634,28 @@ def replay_real_tape(
 ) -> dict[str, PathSummary]:
     """Strictly causal replay of all 5 policies on the real Deribit BTC/ETH trade tape.
 
-    Policies observe ONLY past-or-present real Deribit prints at each step ``t``.
+    Policies AND cross-venue snipers observe ONLY past-or-present real Deribit prints
+    at each step ``t`` (zero future lookahead in fills, inventories, or quotes).
     Execution combines real ETH trade-flow arrival intensity in each bucket with
-    cross-venue sniping when real BTC moves push realized ``markout_horizon_s``
-    ETH value past resting stale quotes. Exact P&L conservation (<1e-12) holds
-    via ``MultiAssetLedger``.
+    causal cross-venue sniping driven by contemporaneous BTC-to-ETH staleness.
+    Realized ``markout_horizon_s`` ETH prints are used solely for ex-post markout
+    attribution inside ``MultiAssetLedger`` (exact P&L conservation <1e-12).
     """
+    for name, val in (
+        ("dt", dt),
+        ("latency_gap_ms", latency_gap_ms),
+        ("leader_fee_bps", leader_fee_bps),
+        ("sniper_cost_bps", sniper_cost_bps),
+        ("markout_horizon_s", markout_horizon_s),
+        ("follower_lot_usd", follower_lot_usd),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+    if dt <= 0.0 or markout_horizon_s <= 0.0 or follower_lot_usd <= 0.0:
+        raise ValueError("dt, markout_horizon_s, and follower_lot_usd must be > 0.")
+    if leader_fee_bps < 0.0 or sniper_cost_bps < 0.0:
+        raise ValueError("leader_fee_bps and sniper_cost_bps must be >= 0.")
+
     t_l, p_l = collapse_same_timestamp_trades(snapshot["leader_trades"])
     t_f, p_f = collapse_same_timestamp_trades(snapshot["follower_trades"])
     grid_t, g_l, g_f = build_causal_grid(t_l, p_l, t_f, p_f, dt)
@@ -528,9 +665,11 @@ def replay_real_tape(
         raise ValueError("Tape too short for replay.")
 
     # Count actual ETH prints per step bucket to drive authentic real-tape flow intensity
-    raw_eth_ts = np.array([tr["ts"] / 1000.0 for tr in snapshot["follower_trades"]], dtype=np.float64)
+    raw_eth_ts = np.array([int(tr["ts"]) / 1000.0 for tr in snapshot["follower_trades"]], dtype=np.float64)
     raw_eth_dir = np.array([1 if tr.get("d") == "b" else -1 for tr in snapshot["follower_trades"]])
-    bucket_idx = np.searchsorted(grid_t, raw_eth_ts, side="right") - 1
+    t0_grid = float(grid_t[0])
+    grid_rel = grid_t - t0_grid
+    bucket_idx = np.searchsorted(grid_rel, (raw_eth_ts - t0_grid) + 1.0e-9, side="right") - 1
     buy_counts = np.zeros(n, dtype=np.int64)
     sell_counts = np.zeros(n, dtype=np.int64)
     for b_i, d_i in zip(bucket_idx, raw_eth_dir, strict=True):
@@ -540,7 +679,25 @@ def replay_real_tape(
             else:
                 sell_counts[b_i] += 1
 
-    # Ex-post markout fundamental benchmark for attribution & sniper valuation (NEVER passed to policies)
+    # Strictly causal leader-driven staleness series for cross-venue sniper valuation (uses ONLY <= t).
+    # Decays on markout_horizon_s (2.0s, matching empirical ETH inter-print spacing ~1.4s) and clears
+    # immediately as ETH prints catch up in the leader's direction.
+    sniper_decay = math.exp(-dt / markout_horizon_s)
+    f_sniper = np.empty(n + 1, dtype=np.float64)
+    f_sniper[0] = float(g_f[0])
+    sniper_gap = 0.0
+    for t in range(1, n + 1):
+        dx_l = math.log(float(g_l[t]) / float(g_l[t - 1]))
+        dy_f = math.log(float(g_f[t]) / float(g_f[t - 1]))
+        sniper_gap = sniper_decay * sniper_gap + dx_l
+        # Subtract follower catch-up in the same direction without creating reverse staleness
+        if sniper_gap > 0.0 and dy_f > 0.0:
+            sniper_gap = max(0.0, sniper_gap - dy_f)
+        elif sniper_gap < 0.0 and dy_f < 0.0:
+            sniper_gap = min(0.0, sniper_gap - dy_f)
+        f_sniper[t] = float(g_f[t]) * math.exp(sniper_gap)
+
+    # Ex-post markout benchmark strictly for post-trade attribution (NEVER used in fills or quotes)
     h_steps = max(1, int(round(markout_horizon_s / dt)))
     f_markout = np.empty(n + 1, dtype=np.float64)
     for t in range(n + 1):
@@ -580,6 +737,7 @@ def replay_real_tape(
             f_t = float(g_f[t])
             l_next = float(g_l[t + 1])
             f_next = float(g_f[t + 1])
+            f_sn = float(f_sniper[t])
             f_mo = float(f_markout[t])
 
             obs = Observation(
@@ -593,8 +751,24 @@ def replay_real_tape(
                 follower_lot_qty=lot_qty,
                 leader_fee_bps=leader_fee_bps,
                 latency_gap_ms=latency_gap_ms,
+                latency_jitter_ms=jitter,
             )
             q = policy.step(obs)
+            if not (
+                math.isfinite(q.bid)
+                and math.isfinite(q.ask)
+                and math.isfinite(q.target_leader_qty)
+            ):
+                raise ValueError(f"Non-finite quote emitted during replay at step {t}: {q!r}")
+            if q.bid_active and q.bid <= 0.0:
+                raise ValueError(f"Non-positive active bid during replay at step {t}: {q.bid!r}")
+            if q.ask_active and q.ask <= 0.0:
+                raise ValueError(f"Non-positive active ask during replay at step {t}: {q.ask!r}")
+            if q.bid_active and q.ask_active and q.bid >= q.ask:
+                raise ValueError(
+                    f"Crossed or locked quote during replay at step {t}: bid={q.bid}, ask={q.ask}"
+                )
+
             last_beta = q.beta_hat
             half_spread_sum += 1.0e4 * (0.5 * (q.ask - q.bid) / max(f_t, 1e-12))
             beta_sq_err += (q.beta_hat - beta_ref) ** 2
@@ -603,7 +777,7 @@ def replay_real_tape(
             sniped_ask = False
             sniped_bid = False
 
-            # Check signed BTC return in this step (cross-venue directional sniper trigger)
+            # Strictly causal directional cross-venue sniper trigger (uses ONLY <= t prints)
             btc_ret_bps = (
                 1.0e4 * (l_t - float(g_l[t - 1])) / max(float(g_l[t - 1]), 1e-12)
                 if t > 0
@@ -612,9 +786,9 @@ def replay_real_tape(
             sniper_wins = float(z_race[t]) < (latency_gap_ms / jitter)
 
             if prev_quote is not None:
-                if btc_ret_bps >= 1.0:
-                    if prev_quote.ask_active and f_mo > prev_quote.ask * (1.0 + sniper_edge):
-                        new_stale = q.ask_active and f_mo > q.ask * (1.0 + sniper_edge)
+                if btc_ret_bps >= 1.0 and f_sn > f_t * (1.0 + sniper_edge):
+                    if prev_quote.ask_active and f_sn > prev_quote.ask * (1.0 + sniper_edge):
+                        new_stale = q.ask_active and f_sn > q.ask * (1.0 + sniper_edge)
                         if (not q.reacts_to_leader) or sniper_wins:
                             fills.append(
                                 FillEvent(t, -1, lot_qty, prev_quote.ask, f_t, f_mo, 0.0, True)
@@ -623,13 +797,13 @@ def replay_real_tape(
                         elif new_stale:
                             fills.append(FillEvent(t, -1, lot_qty, q.ask, f_t, f_mo, 0.0, True))
                             sniped_ask = True
-                    elif q.ask_active and f_mo > q.ask * (1.0 + sniper_edge):
+                    elif q.ask_active and f_sn > q.ask * (1.0 + sniper_edge):
                         fills.append(FillEvent(t, -1, lot_qty, q.ask, f_t, f_mo, 0.0, True))
                         sniped_ask = True
 
-                if btc_ret_bps <= -1.0:
-                    if prev_quote.bid_active and f_mo < prev_quote.bid * (1.0 - sniper_edge):
-                        new_stale = q.bid_active and f_mo < q.bid * (1.0 - sniper_edge)
+                if btc_ret_bps <= -1.0 and f_sn < f_t * (1.0 - sniper_edge):
+                    if prev_quote.bid_active and f_sn < prev_quote.bid * (1.0 - sniper_edge):
+                        new_stale = q.bid_active and f_sn < q.bid * (1.0 - sniper_edge)
                         if (not q.reacts_to_leader) or sniper_wins:
                             fills.append(
                                 FillEvent(t, +1, lot_qty, prev_quote.bid, f_t, f_mo, 0.0, True)
@@ -638,22 +812,22 @@ def replay_real_tape(
                         elif new_stale:
                             fills.append(FillEvent(t, +1, lot_qty, q.bid, f_t, f_mo, 0.0, True))
                             sniped_bid = True
-                    elif q.bid_active and f_mo < q.bid * (1.0 - sniper_edge):
+                    elif q.bid_active and f_sn < q.bid * (1.0 - sniper_edge):
                         fills.append(FillEvent(t, +1, lot_qty, q.bid, f_t, f_mo, 0.0, True))
                         sniped_bid = True
 
-            # Real ETH tape-driven uninformed fills (modulated by actual ETH trade prints)
+            # Real ETH tape-driven uninformed fills (dt-invariant: count is already per-bucket)
             if q.bid_active and not sniped_bid:
-                flow_rate = 0.25 + 0.55 * float(sell_counts[t])
                 d_bps = max(-3.0, 1.0e4 * (f_t - q.bid) / max(f_t, 1e-12))
-                p_bid = 1.0 - math.exp(-flow_rate * math.exp(-d_bps / 3.5) * dt)
+                hazard_step = (0.25 * dt + 0.275 * float(sell_counts[t])) * math.exp(-d_bps / 3.5)
+                p_bid = 1.0 - math.exp(-hazard_step)
                 if float(u_noise_bid[t]) < p_bid:
                     fills.append(FillEvent(t, +1, lot_qty, q.bid, f_t, f_mo, 0.0, False))
 
             if q.ask_active and not sniped_ask:
-                flow_rate = 0.25 + 0.55 * float(buy_counts[t])
                 d_bps = max(-3.0, 1.0e4 * (q.ask - f_t) / max(f_t, 1e-12))
-                p_ask = 1.0 - math.exp(-flow_rate * math.exp(-d_bps / 3.5) * dt)
+                hazard_step = (0.25 * dt + 0.275 * float(buy_counts[t])) * math.exp(-d_bps / 3.5)
+                p_ask = 1.0 - math.exp(-hazard_step)
                 if float(u_noise_ask[t]) < p_ask:
                     fills.append(FillEvent(t, -1, lot_qty, q.ask, f_t, f_mo, 0.0, False))
 

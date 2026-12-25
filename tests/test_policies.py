@@ -174,3 +174,110 @@ def test_sniper_catches_freshly_activated_stale_quote() -> None:
         params, traj, _TogglePolicy(PolicyConfig(name="toggle")), seed=0
     )
     assert summary.n_sniper_fills == 1
+
+
+def test_pure_follower_basis_jump_no_false_cross_venue_sniping() -> None:
+    """Pure follower-venue basis jumps (F* == F, no leader move) must NOT trigger cross-venue sniping."""
+    from xasset_mm.simulator import simulate_path
+    from xasset_mm.types import MarketParams
+
+    params = MarketParams(
+        horizon_s=60.0,
+        dt=0.25,
+        rho=0.0,
+        sigma_leader=1e-12,
+        jump_intensity=0.0,
+        basis_jump_intensity=0.5,
+        basis_jump_std=0.005,
+        noise_arrival_rate=0.0,
+        sniper_arrival_prob=1.0,
+        latency_gap_ms=-50.0,
+    )
+    for pname in POLICY_NAMES:
+        summary = simulate_path(params, pname, seed=42)
+        assert summary.n_sniper_fills == 0, f"{pname} falsely sniped on pure follower basis jump"
+
+
+def test_full_xdesk_uses_observation_latency_jitter() -> None:
+    """FullXDeskPolicy latency shield responds to Observation.latency_jitter_ms instead of hardcoded 8ms."""
+    desk_tight = make_policy("full-xdesk")
+    desk_wide = make_policy("full-xdesk")
+    o0_tight = Observation(0, 0.0, 0.25, 45000.0, 1500.0, 0.0, 0.0, 1000.0 / 1500.0, 2.0, 5.0, 1.0)
+    o0_wide = Observation(0, 0.0, 0.25, 45000.0, 1500.0, 0.0, 0.0, 1000.0 / 1500.0, 2.0, 5.0, 20.0)
+    desk_tight.step(o0_tight)
+    desk_wide.step(o0_wide)
+
+    q_tight = desk_tight.step(
+        Observation(1, 0.25, 0.25, 45000.0, 1500.0, 0.0, 0.0, 1000.0 / 1500.0, 2.0, 5.0, 1.0)
+    )
+    q_wide = desk_wide.step(
+        Observation(1, 0.25, 0.25, 45000.0, 1500.0, 0.0, 0.0, 1000.0 / 1500.0, 2.0, 5.0, 20.0)
+    )
+    # At delta=+5ms, Phi(5/1) ~ 1.0 > Phi(5/20) ~ 0.60 -> tighter jitter widens spread more
+    assert (q_tight.ask - q_tight.bid) > (q_wide.ask - q_wide.bid)
+
+
+def test_simulator_and_config_reject_invalid_quotes_and_params() -> None:
+    """Invalid MarketParams, PolicyConfig, and crossed/NaN quotes fail loudly with ValueError."""
+    from xasset_mm.policies import BasePolicy
+    from xasset_mm.simulator import generate_market_trajectory, simulate_on_trajectory
+    from xasset_mm.types import MarketParams, Quote
+
+    with pytest.raises(ValueError):
+        MarketParams(sigma_leader=0.0)
+    with pytest.raises(ValueError):
+        MarketParams(rho=1.5)
+    with pytest.raises(ValueError):
+        MarketParams(dt=-0.1)
+    with pytest.raises(ValueError):
+        PolicyConfig(name="full-xdesk", inv_horizon_s=-1.0)
+    with pytest.raises(ValueError):
+        PolicyConfig(name="full-xdesk", gamma_inv=0.0)
+
+    class _CrossedPolicy(BasePolicy):
+        def step(self, obs: Observation) -> Quote:
+            return Quote(
+                bid=obs.follower_mid * 1.01,
+                ask=obs.follower_mid * 0.99,
+                fair_value=obs.follower_mid,
+                target_leader_qty=0.0,
+                reacts_to_leader=False,
+                beta_hat=1.0,
+                rho_hat=0.8,
+                basis_hat=0.0,
+            )
+
+    class _NanPolicy(BasePolicy):
+        def step(self, obs: Observation) -> Quote:
+            return Quote(
+                bid=float("nan"),
+                ask=obs.follower_mid * 1.01,
+                fair_value=obs.follower_mid,
+                target_leader_qty=0.0,
+                reacts_to_leader=False,
+                beta_hat=1.0,
+                rho_hat=0.8,
+                basis_hat=0.0,
+            )
+
+    params = MarketParams(horizon_s=2.0, dt=0.25)
+    traj = generate_market_trajectory(params, seed=1)
+    with pytest.raises(ValueError, match="Crossed or locked"):
+        simulate_on_trajectory(params, traj, _CrossedPolicy(PolicyConfig(name="crossed")), seed=1)
+    with pytest.raises(ValueError, match="Non-finite quote"):
+        simulate_on_trajectory(params, traj, _NanPolicy(PolicyConfig(name="nan")), seed=1)
+
+
+def test_crn_alignment_preserved_when_sweeping_jump_intensity() -> None:
+    """Sweeping leader jump_intensity must not desynchronize noise/sniper CRN streams."""
+    import numpy as np
+
+    from xasset_mm.simulator import generate_market_trajectory
+    from xasset_mm.types import MarketParams
+
+    t0 = generate_market_trajectory(MarketParams(horizon_s=30.0, jump_intensity=0.0), seed=55)
+    t1 = generate_market_trajectory(MarketParams(horizon_s=30.0, jump_intensity=0.2), seed=55)
+    assert np.array_equal(t0.u_noise_bid, t1.u_noise_bid)
+    assert np.array_equal(t0.u_noise_ask, t1.u_noise_ask)
+    assert np.array_equal(t0.u_sniper_active, t1.u_sniper_active)
+    assert np.array_equal(t0.z_sniper_race, t1.z_sniper_race)
